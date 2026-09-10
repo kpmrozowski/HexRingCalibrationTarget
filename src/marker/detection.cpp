@@ -649,6 +649,35 @@ std::optional<base::ImageDecoding> detection::detect_and_identify(cv::Mat1b &inp
                                marker_area, calibrated_area);
 }
 
+std::vector<base::MarkerCoding> detection::BlobAttempt::to_markers() const
+{
+    std::vector<base::MarkerCoding> markers;
+    markers.reserve(marker_count());
+    for (size_t marker_idx = 0; marker_idx < marker_count(); ++marker_idx)
+    {
+        const float *fields = marker_fields.data() + marker_idx * kFieldsPerMarker;
+        markers.emplace_back(static_cast<int>(fields[0]), fields[1], fields[2], static_cast<int>(fields[3]),
+                             static_cast<int>(fields[4]), fields[5], fields[6]);
+    }
+    return markers;
+}
+
+void detection::BlobAttempt::set_markers(const std::vector<base::MarkerCoding> &markers)
+{
+    marker_fields.clear();
+    marker_fields.reserve(markers.size() * kFieldsPerMarker);
+    for (const base::MarkerCoding &marker : markers)
+    {
+        marker_fields.push_back(static_cast<float>(marker.label_ring_));
+        marker_fields.push_back(marker.row_);
+        marker_fields.push_back(marker.col_);
+        marker_fields.push_back(static_cast<float>(marker.width_ring_));
+        marker_fields.push_back(static_cast<float>(marker.height_ring_));
+        marker_fields.push_back(marker.black_value_);
+        marker_fields.push_back(marker.white_value_);
+    }
+}
+
 detection::CirclegridBlobResult detection::detect_circlegrid_blobs(
     const cv::Mat1b &input, const DetectionParameters &parameters, const BoardCircleGrid &board, const int image_idx,
     const std::optional<std::vector<base::MarkerCoding>> &prebuilt_coding_markers)
@@ -667,13 +696,13 @@ detection::CirclegridBlobResult detection::detect_circlegrid_blobs(
     // pass-1 detections. One attempt, at scale 1.0.
     if (prebuilt_coding_markers.has_value())
     {
+        const std::vector<base::MarkerCoding> &markers = prebuilt_coding_markers.value();
         BlobAttempt attempt;
         attempt.brightness_scale = 1.0f;
-        attempt.coding_markers = prebuilt_coding_markers.value();
+        attempt.set_markers(markers);
         std::vector<cv::Point2f> centers;
-        attempt.fcg_found =
-            attempt.coding_markers.size() >= total_expected_markers &&
-            identification::circlegrid::find_circles_grid_centers(centers, attempt.coding_markers, board);
+        attempt.fcg_found = markers.size() >= total_expected_markers &&
+                            identification::circlegrid::find_circles_grid_centers(centers, markers, board);
         result.attempts.push_back(std::move(attempt));
         return result;
     }
@@ -708,21 +737,23 @@ detection::CirclegridBlobResult detection::detect_circlegrid_blobs(
         const auto ring_and_coding =
             filter_as_objects_simple_descriptors_rings(input_scaled, inverted_binarization_temp, parameters);
 
-        BlobAttempt attempt;
-        attempt.brightness_scale = brightness_scale;
+        std::vector<base::MarkerCoding> coding_markers;
         for (const auto &marker : ring_and_coding)
         {
             if (marker.type_ == base::Type::CODING)
             {
-                attempt.coding_markers.emplace_back(marker.label_, marker.row_, marker.col_, marker.width_,
-                                                    marker.height_, marker.black_value_, marker.white_value_);
+                coding_markers.emplace_back(marker.label_, marker.row_, marker.col_, marker.width_, marker.height_,
+                                            marker.black_value_, marker.white_value_);
             }
         }
 
+        BlobAttempt attempt;
+        attempt.brightness_scale = brightness_scale;
+        attempt.set_markers(coding_markers);
+
         std::vector<cv::Point2f> centers;
-        attempt.fcg_found =
-            attempt.coding_markers.size() >= total_expected_markers &&
-            identification::circlegrid::find_circles_grid_centers(centers, attempt.coding_markers, board);
+        attempt.fcg_found = coding_markers.size() >= total_expected_markers &&
+                            identification::circlegrid::find_circles_grid_centers(centers, coding_markers, board);
 
         result.attempts.push_back(std::move(attempt));
     }
@@ -732,9 +763,14 @@ detection::CirclegridBlobResult detection::detect_circlegrid_blobs(
 base::ImageDecoding detection::identify_circlegrid_from_blobs(
     const CirclegridBlobResult &blobs, cv::Mat1b &input, const DetectionParameters &parameters,
     const BoardCircleGrid &board, identification::circlegrid::TrackingState &tracker_state,
-    const std::filesystem::path &output_path)
+    const std::filesystem::path &output_path, bool *out_tracker_reset)
 {
     const int image_idx = blobs.image_idx;
+
+    if (out_tracker_reset != nullptr)
+    {
+        *out_tracker_reset = false;
+    }
 
     // Adapt the identifier's absolute pixel tolerances to this image size. They
     // were tuned at 800x600; on a larger sensor the same physical displacement
@@ -790,15 +826,15 @@ base::ImageDecoding detection::identify_circlegrid_from_blobs(
     for (size_t attempt_idx = 0; attempt_idx < blobs.attempts.size(); ++attempt_idx)
     {
         const BlobAttempt &attempt = blobs.attempts[attempt_idx];
+        const std::vector<base::MarkerCoding> attempt_markers = attempt.to_markers();
 
         std::vector<int> indices_temp;
         const bool find_circles_grid_succeeded =
-            attempt.coding_markers.size() >= total_expected_markers &&
-            identification::circlegrid::test_find_circles_grid(indices_temp, attempt.coding_markers, board,
-                                                               tracker_state);
+            attempt_markers.size() >= total_expected_markers &&
+            identification::circlegrid::test_find_circles_grid(indices_temp, attempt_markers, board, tracker_state);
 
         spdlog::info("image {}: brightness scale {}: found {} coding markers, findCirclesGrid: {}", image_idx,
-                      attempt.brightness_scale, attempt.coding_markers.size(),
+                      attempt.brightness_scale, attempt_markers.size(),
                       find_circles_grid_succeeded ? "PASS" : "FAIL");
 
         // Decide if this result is better than the current best
@@ -816,9 +852,8 @@ base::ImageDecoding detection::identify_circlegrid_from_blobs(
         {
             // Both pass - prefer exactly the expected count, or closer to it
             const size_t expected = total_expected_markers;
-            const size_t curr_diff = attempt.coding_markers.size() >= expected
-                                         ? attempt.coding_markers.size() - expected
-                                         : expected - attempt.coding_markers.size();
+            const size_t curr_diff = attempt_markers.size() >= expected ? attempt_markers.size() - expected
+                                                                        : expected - attempt_markers.size();
             const size_t best_diff =
                 best_marker_count >= expected ? best_marker_count - expected : expected - best_marker_count;
 
@@ -826,7 +861,7 @@ base::ImageDecoding detection::identify_circlegrid_from_blobs(
             {
                 is_better = true;
             }
-            else if (curr_diff == best_diff && attempt.coding_markers.size() > best_marker_count)
+            else if (curr_diff == best_diff && attempt_markers.size() > best_marker_count)
             {
                 is_better = true;
             }
@@ -834,7 +869,7 @@ base::ImageDecoding detection::identify_circlegrid_from_blobs(
         else if (!find_circles_grid_succeeded && !best_find_circles_grid_succeeded)
         {
             // Both fail - prefer more markers
-            if (attempt.coding_markers.size() > best_marker_count)
+            if (attempt_markers.size() > best_marker_count)
             {
                 is_better = true;
             }
@@ -842,7 +877,7 @@ base::ImageDecoding detection::identify_circlegrid_from_blobs(
 
         if (is_better)
         {
-            best_coding_markers = attempt.coding_markers;
+            best_coding_markers = attempt_markers;
             best_indices = indices_temp;
             best_brightness_scale = attempt.brightness_scale;
             best_find_circles_grid_succeeded = find_circles_grid_succeeded;
@@ -952,6 +987,10 @@ base::ImageDecoding detection::identify_circlegrid_from_blobs(
             spdlog::warn("image {}: tracker diverged (matched={}, ratio={:.2f}, avg_cost={:.1f}), resetting state",
                           image_idx, tracking_result.matched_count, identified_ratio, tracking_result.avg_cost);
             tracker_state.clear();
+            if (out_tracker_reset != nullptr)
+            {
+                *out_tracker_reset = true;
+            }
             // Use whatever primary identification we have (even if poor)
         }
         else if (tracking_result.matched_count > primary_identified)
