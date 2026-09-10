@@ -1064,9 +1064,12 @@ void TrackingState::update_blob_velocity_fields(const std::vector<base::MarkerCo
 // second opinion on the same data. They were not independent, and the merge had
 // no way to tell.
 //
-// tests/test_tracking_state_clear_is_complete.py reads the member list out of
-// the header and fails if one of them is not named here, so adding a member
-// without clearing it is caught rather than discovered later.
+// The kalibr workspace that vendors this target guards the list: its
+// tests/test_tracking_state_clear_is_complete.py -- in the kalibr repository, not
+// in this one, which has a tests/ directory of its own -- reads the member list out
+// of the header and fails if one of them is not named here, so adding a member
+// without clearing it is caught rather than discovered later. A standalone checkout
+// of this repository has no such guard and has to maintain the list by hand.
 void TrackingState::clear()
 {
     prev_markers_.clear();
