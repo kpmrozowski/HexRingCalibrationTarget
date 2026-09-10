@@ -128,7 +128,18 @@ struct TrackingState
     // Indexed by global_id: last_fcg_positions_[gid] = image position
     std::vector<cv::Point2f> last_fcg_positions_;
     bool fcg_ever_succeeded_ = false;  // true after first findCirclesGrid success
-    int last_fcg_frame_ = -1;
+
+    /// Value of frame_counter_ when last_fcg_positions_ was stored, or -1.
+    ///
+    /// This is a count of frames this tracker has *visited*, not a position in
+    /// the recording. The staleness tests in detection.cpp need "how many frames
+    /// of tracking stand between this frame and its anchor", and that question
+    /// has a direction: the backward identification sweep walks recording
+    /// positions downwards, so a difference of positions goes negative there and
+    /// any anchor, however old, would pass a "<= 20" test. frame_counter_ rises
+    /// in whichever order the sweep visits frames, so the difference is always
+    /// the number of frames since the anchor.
+    int last_fcg_visit_ = -1;
 
     // ORB motion field data
     std::vector<cv::KeyPoint> prev_orb_keypoints_;

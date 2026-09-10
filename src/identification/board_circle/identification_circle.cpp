@@ -1049,18 +1049,49 @@ void TrackingState::update_blob_velocity_fields(const std::vector<base::MarkerCo
     }
 }
 
+// A cleared tracker is an empty one: every member below goes back to the value a
+// freshly constructed TrackingState would have, with no exceptions.
+//
+// It did not used to. fcg_ever_succeeded_, last_fcg_positions_, last_fcg_visit_,
+// last_method_, detected_positions_history_, history_write_idx_, the two blob
+// velocity fields and prev_blob_positions_ all survived a clear, and the
+// identification pass runs two sweeps over the recording in one process with a
+// clear between them. The second sweep therefore started with
+// fcg_ever_succeeded_ already true, which switches off the gate that returns
+// failure for frames reached before that sweep's own first findCirclesGrid
+// anchor -- so those frames were identified from the *first* sweep's stored
+// anchor positions and then fed into the merge as if they were an independent
+// second opinion on the same data. They were not independent, and the merge had
+// no way to tell.
+//
+// tests/test_tracking_state_clear_is_complete.py reads the member list out of
+// the header and fails if one of them is not named here, so adding a member
+// without clearing it is caught rather than discovered later.
 void TrackingState::clear()
 {
     prev_markers_.clear();
     prev_global_ids_.clear();
     prev_image_size_ = cv::Size(0, 0);
     has_previous_ = false;
+    last_method_.clear();
     tracks_.clear();
     orientation_locked_ = false;
     frame_counter_ = 0;
     prev_findcircles_centers_.clear();
+    for (auto& frame_positions : detected_positions_history_)
+    {
+        frame_positions.clear();
+    }
+    history_write_idx_ = 0;
+    last_fcg_positions_.clear();
+    fcg_ever_succeeded_ = false;
+    last_fcg_visit_ = -1;
     prev_orb_keypoints_.clear();
     prev_orb_descriptors_.release();
+    forward_blob_field_ = BlobVelocityField{};
+    backward_blob_field_ = BlobVelocityField{};
+    prev_blob_positions_.clear();
+    debug_prediction_vectors_.clear();
 }
 
 void TrackingState::update_orb(const cv::Mat1b& image)

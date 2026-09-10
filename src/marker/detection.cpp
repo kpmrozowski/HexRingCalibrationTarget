@@ -945,7 +945,10 @@ base::ImageDecoding detection::identify_circlegrid_from_blobs(
                 tracker_state.last_fcg_positions_[global_ids[i]] =
                     cv::Point2f(coding_markers[i].col_, coding_markers[i].row_);
         }
-        tracker_state.last_fcg_frame_ = image_idx;
+        // Stamp the anchor with how many frames this tracker has visited, not with
+        // where the frame sits in the recording. The two staleness tests below read
+        // it back, and they must work in a sweep that walks the recording backwards.
+        tracker_state.last_fcg_visit_ = tracker_state.frame_counter_;
         spdlog::debug("image {}: stored findCirclesGrid reference positions", image_idx);
     }
 
@@ -980,6 +983,14 @@ base::ImageDecoding detection::identify_circlegrid_from_blobs(
         // Detect tracker divergence: if Hungarian identifies very few markers
         // relative to detected blobs AND with high cost, the tracking state is
         // corrupted. Clear it so subsequent frames start fresh.
+        //
+        // "Fresh" now really means fresh: the clear drops the stored
+        // findCirclesGrid reference positions and fcg_ever_succeeded_ along with
+        // everything else, so the frames after a divergence are skipped until
+        // findCirclesGrid succeeds again, instead of being recovered from a
+        // reference the diverged tracker left behind. That reference was recorded
+        // before whatever went wrong went wrong, and this is the one place in the
+        // detector that has decided the state is untrustworthy.
         const float identified_ratio = static_cast<float>(tracking_result.matched_count)
             / std::max(1.f, static_cast<float>(coding_markers.size()));
         if (tracking_result.matched_count <= primary_identified && identified_ratio < 0.25f)
@@ -1092,9 +1103,21 @@ base::ImageDecoding detection::identify_circlegrid_from_blobs(
             && static_cast<int>(tracker_state.last_fcg_positions_.size()) == total_markers;
         // Skip brute-force when FCG pixel recovery (H2) is available — it does the
         // same job with tighter threshold (10px vs 33px) and velocity cross-check.
+        //
+        // Staleness is counted in frames this tracker has visited, never as a
+        // difference of recording positions. image_idx is a position, and the
+        // backward identification sweep visits positions in descending order, so
+        // image_idx - anchor_position is <= 0 for every frame after that sweep's
+        // own first anchor: the test would read "recent" for an anchor of any age
+        // and this fallback could never run backwards at all. frame_counter_ rises
+        // in the sweep's own order, so the difference is the number of frames of
+        // tracking that stand between this frame and its anchor, which is what the
+        // horizon of 20 is about. A frame that produced no markers whatsoever
+        // returns before frame_counter_ advances, so it does not age an anchor --
+        // it contributed no tracking to age it with.
         const bool has_recent_fcg_bf = has_fcg_ref
-            && tracker_state.last_fcg_frame_ >= 0
-            && (image_idx - tracker_state.last_fcg_frame_) <= 20;
+            && tracker_state.last_fcg_visit_ >= 0
+            && (tracker_state.frame_counter_ - tracker_state.last_fcg_visit_) <= 20;
         const bool need_brute_force = current_id_count < std::max(8, total_markers / 3)
             && static_cast<int>(coding_markers.size()) >= total_markers / 2
             && !has_recent_fcg_bf;
@@ -1589,10 +1612,13 @@ base::ImageDecoding detection::identify_circlegrid_from_blobs(
     const int unidentified_count =
         static_cast<int>(std::count_if(rings.begin(), rings.end(), [](const auto& r) { return r.global_id_ < 0; }));
     const int total_markers_h2 = board.rows_ * board.cols_;
+    // Counted in visited frames rather than in recording positions, for the reason
+    // spelled out at the brute-force gate above: a position difference runs the
+    // wrong way in the backward sweep and would make every anchor look recent.
     const bool has_recent_fcg = !tracker_state.last_fcg_positions_.empty()
         && static_cast<int>(tracker_state.last_fcg_positions_.size()) == total_markers_h2
-        && tracker_state.last_fcg_frame_ >= 0
-        && (image_idx - tracker_state.last_fcg_frame_) <= 20;
+        && tracker_state.last_fcg_visit_ >= 0
+        && (tracker_state.frame_counter_ - tracker_state.last_fcg_visit_) <= 20;
 
     bool fcg_early_recovery_done = false;
     if (unidentified_count > 0 && has_recent_fcg)
