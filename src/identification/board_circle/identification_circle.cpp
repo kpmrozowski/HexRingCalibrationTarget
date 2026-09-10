@@ -852,13 +852,13 @@ cv::Point2f BlobVelocityField::transport_predict(const cv::Point2f& query, float
 }
 
 void TrackingState::update(const std::vector<base::MarkerCoding>& markers, const std::vector<int>& global_ids,
-                           const cv::Mat1b& image)
+                           const cv::Size& image_size)
 {
     update_tracks(markers, global_ids);
     update_blob_velocity_fields(markers);
     prev_markers_ = markers;
     prev_global_ids_ = global_ids;
-    prev_image_ = image.clone();
+    prev_image_size_ = image_size;
     has_previous_ = true;
 
     // Store current blob positions as prev for next frame
@@ -1053,7 +1053,7 @@ void TrackingState::clear()
 {
     prev_markers_.clear();
     prev_global_ids_.clear();
-    prev_image_.release();
+    prev_image_size_ = cv::Size(0, 0);
     has_previous_ = false;
     tracks_.clear();
     orientation_locked_ = false;
@@ -1124,8 +1124,8 @@ cv::Point2f TrackingState::predict_position_with_orb(
 
     // Find 4 nearest ORB features within 10% of shorter image edge
     const float max_radius = std::min(
-        static_cast<float>(prev_image_.cols),
-        static_cast<float>(prev_image_.rows)) * 0.1f;
+        static_cast<float>(prev_image_size_.width),
+        static_cast<float>(prev_image_size_.height)) * 0.1f;
 
     struct Neighbor { float dist; cv::Point2f displacement; };
     std::vector<Neighbor> neighbors;
@@ -1474,7 +1474,7 @@ HungarianTrackingResult circlegrid::identify_with_hungarian_tracking(const Track
                 : (board.rows_ % 2 == 0 && board.cols_ % 2 == 0);
 
             const float img_short_edge = static_cast<float>(
-                std::min(state.prev_image_.cols, state.prev_image_.rows));
+                std::min(state.prev_image_size_.width, state.prev_image_size_.height));
             const float absolute_cap = 0.05f * img_short_edge;
 
             // In-Hungarian velocity check DISABLED: the RANSAC homography validation
@@ -2441,11 +2441,11 @@ static float compute_orientation_cost(const std::vector<cv::Point2f>& centers,
     return total_err / static_cast<float>(board_pts.size());
 }
 
-bool circlegrid::test_find_circles_grid(std::vector<int>& indices,
-                                        const std::vector<base::MarkerCoding>& coding_markers,
-                                        const BoardCircleGrid& board,
-                                        TrackingState& tracker_state)
+bool circlegrid::find_circles_grid_centers(std::vector<cv::Point2f>& centers,
+                                           const std::vector<base::MarkerCoding>& coding_markers,
+                                           const BoardCircleGrid& board)
 {
+    centers.clear();
     const int total = board.rows_ * board.cols_;
     if (static_cast<int>(coding_markers.size()) < total)
     {
@@ -2501,7 +2501,6 @@ bool circlegrid::test_find_circles_grid(std::vector<int>& indices,
                       grid_params.minDistanceToAddKeypoint, grid_params.minRNGEdgeSwitchDist);
     }
 
-    std::vector<cv::Point2f> centers;
     bool found = false;
 
     // Try clustering first, then non-clustering
@@ -2559,6 +2558,18 @@ bool circlegrid::test_find_circles_grid(std::vector<int>& indices,
             centers = swapped;
         }
     }
+
+    return true;
+}
+
+bool circlegrid::orient_and_populate_indices(std::vector<int>& indices,
+                                             const std::vector<base::MarkerCoding>& coding_markers,
+                                             const std::vector<cv::Point2f>& centers_in,
+                                             const BoardCircleGrid& board,
+                                             TrackingState& tracker_state)
+{
+    const int total = board.rows_ * board.cols_;
+    std::vector<cv::Point2f> centers = centers_in;
 
     // Resolve 180° orientation ambiguity.
     // findCirclesGrid can return the grid in two orientations (starting from opposite corners).
@@ -2689,6 +2700,23 @@ bool circlegrid::test_find_circles_grid(std::vector<int>& indices,
     // Non-ambiguous grids or no tracking history: use reference-based orientation
     const auto final_centers = apply_orientation(centers, board.rows_, board.cols_, best_orientation);
     return populate_indices(indices, coding_markers, final_centers);
+}
+
+bool circlegrid::test_find_circles_grid(std::vector<int>& indices,
+                                        const std::vector<base::MarkerCoding>& coding_markers,
+                                        const BoardCircleGrid& board,
+                                        TrackingState& tracker_state)
+{
+    // The original entry point, kept so that every existing caller -- the
+    // standalone cmd_launcher tool, the repair path, the sequential detection
+    // path -- is unaffected by the split. It is now literally the composition of
+    // the two halves, in the order they always ran in.
+    std::vector<cv::Point2f> centers;
+    if (!find_circles_grid_centers(centers, coding_markers, board))
+    {
+        return false;
+    }
+    return orient_and_populate_indices(indices, coding_markers, centers, board, tracker_state);
 }
 
 }  // namespace identification

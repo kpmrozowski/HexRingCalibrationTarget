@@ -97,7 +97,17 @@ struct TrackingState
 {
     std::vector<base::MarkerCoding> prev_markers_;
     std::vector<int> prev_global_ids_;
-    cv::Mat1b prev_image_;
+    /// Size of the frame the previous update came from.
+    ///
+    /// This used to be a clone of the frame itself, taken on every update. Two
+    /// places read it: the Hungarian tracker, for the shorter image edge it caps
+    /// motion against, and the ORB motion-field prediction, which has no live
+    /// caller. Neither wanted the pixels.
+    ///
+    /// Holding them cost 0.31 MB per camera at 640x512 and 2.0 MB at 1640x1232,
+    /// permanently -- and it meant identification could not be run over
+    /// extracted points alone, which is what the single-pass design needs.
+    cv::Size prev_image_size_{0, 0};
     bool has_previous_ = false;
 
     std::string last_method_;
@@ -134,7 +144,7 @@ struct TrackingState
     std::vector<std::pair<cv::Point2f, cv::Point2f>> debug_prediction_vectors_;  // (current_pos, predicted_pos)
 
     void update(const std::vector<base::MarkerCoding>& markers, const std::vector<int>& global_ids,
-                const cv::Mat1b& image);
+                const cv::Size& image_size);
     void update_blob_velocity_fields(const std::vector<base::MarkerCoding>& curr_markers);
     void clear();
 
@@ -181,6 +191,45 @@ float resolution_scale();
 
 void identify_new_markers_by_row_lines(std::vector<base::MarkerRing>& markers, const BoardCircleGrid& board);
 
+/// \brief The half of findCirclesGrid that reads no state.
+///
+/// Builds keypoints from the marker list, hands them to cv::findCirclesGrid
+/// through a pre-detected blob detector, and applies the asymmetric-grid
+/// row-pair fix. The result depends only on the markers and the board, so this
+/// is safe to call from a forked worker: two processes given the same markers
+/// return the same centres.
+///
+/// \param centers        out: grid-ordered centres, one per board position
+/// \param coding_markers this frame's detected markers
+/// \param board          board geometry
+/// \return true when a grid of the board's size was found
+bool find_circles_grid_centers(std::vector<cv::Point2f>& centers,
+                               const std::vector<base::MarkerCoding>& coding_markers,
+                               const BoardCircleGrid& board);
+
+/// \brief The half of findCirclesGrid that reads and writes tracking state.
+///
+/// Resolves the board's 180-degree ambiguity against the reference orientation
+/// held in the tracker -- and against a process-static reference locked by the
+/// first successful frame -- then maps the ordered centres back onto markers.
+///
+/// Single-threaded callers only. That process-static reference means two
+/// processes running this concurrently each lock their own orientation from
+/// whichever frame they happened to see first, which is why identification
+/// belongs in one process.
+///
+/// \param indices        out: global id per marker, -1 where unassigned
+/// \param coding_markers this frame's detected markers
+/// \param centers_in     grid-ordered centres from find_circles_grid_centers
+/// \param board          board geometry
+/// \param tracker_state  live identification state, read and written
+/// \return true when the markers could be mapped to board positions
+bool orient_and_populate_indices(std::vector<int>& indices,
+                                 const std::vector<base::MarkerCoding>& coding_markers,
+                                 const std::vector<cv::Point2f>& centers_in,
+                                 const BoardCircleGrid& board, TrackingState& tracker_state);
+
+/// \brief The two halves above, composed. Unchanged behaviour for every caller.
 bool test_find_circles_grid(std::vector<int>& indices, const std::vector<base::MarkerCoding>& coding_markers,
                             const BoardCircleGrid& board, TrackingState& tracker_state);
 

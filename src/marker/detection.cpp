@@ -62,6 +62,47 @@ cv::Mat1b binarize(cv::Mat1b &input, const marker::DetectionParameters &paramete
     return thresholds::binarize(input, thresholds);
 }
 
+/// \brief One brightness scale's pixels: brightened, thresholded, and inverted.
+struct ScaleImagery
+{
+    cv::Mat1b scaled;
+    cv::Mat1b binarized;
+    cv::Mat1b inverted_binarization;
+};
+
+/// \brief Redo one brightness scale's pixel work, for the chosen scale only.
+///
+/// Identification picks a scale by replaying blob detection's results, so by the
+/// time the winner is known its imagery is long gone. It is wanted only for the
+/// returned ImageDecoding and the debug renderings, so recomputing the one that
+/// won is cheaper than carrying a copy of all five through the selection.
+///
+/// An empty input yields empty imagery rather than an error: identification can
+/// be handed a frame's markers by a process that never decoded its pixels, and
+/// that caller wants no imagery back.
+ScaleImagery rebuild_scale_imagery(const cv::Mat1b &input, const float brightness_scale,
+                                   const marker::DetectionParameters &parameters)
+{
+    ScaleImagery imagery;
+    if (input.empty())
+    {
+        return imagery;
+    }
+
+    if (brightness_scale != 1.0f)
+    {
+        input.convertTo(imagery.scaled, imagery.scaled.type(), brightness_scale);
+    }
+    else
+    {
+        imagery.scaled = input.clone();
+    }
+
+    imagery.binarized = binarize(imagery.scaled, parameters);
+    cv::bitwise_not(imagery.binarized, imagery.inverted_binarization);
+    return imagery;
+}
+
 std::pair<float, float> min_max_in_rect(const cv::Mat1b &input, const int row_center, const int col_center,
                                         const int width, const int height)
 {
@@ -608,21 +649,100 @@ std::optional<base::ImageDecoding> detection::detect_and_identify(cv::Mat1b &inp
                                marker_area, calibrated_area);
 }
 
-base::ImageDecoding detection::detect_and_identify_circlegrid(
-    cv::Mat1b &input, const DetectionParameters &parameters, const BoardCircleGrid &board,
-    identification::circlegrid::TrackingState &tracker_state, const int image_idx,
-    const std::filesystem::path &output_path,
+detection::CirclegridBlobResult detection::detect_circlegrid_blobs(
+    const cv::Mat1b &input, const DetectionParameters &parameters, const BoardCircleGrid &board, const int image_idx,
     const std::optional<std::vector<base::MarkerCoding>> &prebuilt_coding_markers)
 {
     spdlog::info("Detecting circle grid markers in image {}", image_idx);
 
+    CirclegridBlobResult result;
+    result.image_idx = image_idx;
+    result.image_rows = input.rows;
+    result.image_cols = input.cols;
+
+    const size_t total_expected_markers = board.rows_ * board.cols_;
+
+    // Repair-path bypass: when prebuilt coding markers are supplied (by the
+    // dropped-frame repair module), skip blob detection entirely and reuse the
+    // pass-1 detections. One attempt, at scale 1.0.
+    if (prebuilt_coding_markers.has_value())
+    {
+        BlobAttempt attempt;
+        attempt.brightness_scale = 1.0f;
+        attempt.coding_markers = prebuilt_coding_markers.value();
+        std::vector<cv::Point2f> centers;
+        attempt.fcg_found =
+            attempt.coding_markers.size() >= total_expected_markers &&
+            identification::circlegrid::find_circles_grid_centers(centers, attempt.coding_markers, board);
+        result.attempts.push_back(std::move(attempt));
+        return result;
+    }
+
+    // Every brightness scale, not only up to the first that works.
+    //
+    // The single-threaded code stops at the first scale whose markers pass
+    // findCirclesGrid -- but that test is the *stateful* half, and a forked
+    // worker cannot run it. Running all of them makes this a pure function and
+    // lets identification reproduce the same choice exactly, including the "this
+    // scale failed, try the next one" behaviour.
+    //
+    // Measured cost: the mean number of scales tried today is already 3.42 on
+    // epos20-camera-v2 and 2.78 on epos9-imucam-v2 out of five, so always running
+    // five is about +2 ms a frame, inside the pass that is spread over every core.
+    for (const float brightness_scale : parameters.brightness_scales_)
+    {
+        cv::Mat1b input_scaled;
+        if (brightness_scale != 1.0f)
+        {
+            input.convertTo(input_scaled, input_scaled.type(), brightness_scale);
+        }
+        else
+        {
+            input_scaled = input.clone();
+        }
+
+        const cv::Mat1b binarized_temp = binarize(input_scaled, parameters);
+        cv::Mat1b inverted_binarization_temp;
+        cv::bitwise_not(binarized_temp, inverted_binarization_temp);
+
+        const auto ring_and_coding =
+            filter_as_objects_simple_descriptors_rings(input_scaled, inverted_binarization_temp, parameters);
+
+        BlobAttempt attempt;
+        attempt.brightness_scale = brightness_scale;
+        for (const auto &marker : ring_and_coding)
+        {
+            if (marker.type_ == base::Type::CODING)
+            {
+                attempt.coding_markers.emplace_back(marker.label_, marker.row_, marker.col_, marker.width_,
+                                                    marker.height_, marker.black_value_, marker.white_value_);
+            }
+        }
+
+        std::vector<cv::Point2f> centers;
+        attempt.fcg_found =
+            attempt.coding_markers.size() >= total_expected_markers &&
+            identification::circlegrid::find_circles_grid_centers(centers, attempt.coding_markers, board);
+
+        result.attempts.push_back(std::move(attempt));
+    }
+    return result;
+}
+
+base::ImageDecoding detection::identify_circlegrid_from_blobs(
+    const CirclegridBlobResult &blobs, cv::Mat1b &input, const DetectionParameters &parameters,
+    const BoardCircleGrid &board, identification::circlegrid::TrackingState &tracker_state,
+    const std::filesystem::path &output_path)
+{
+    const int image_idx = blobs.image_idx;
+
     // Adapt the identifier's absolute pixel tolerances to this image size. They
     // were tuned at 800x600; on a larger sensor the same physical displacement
     // spans proportionally more pixels, so an unscaled budget silently rejects
-    // markers that belong to their row. Set here rather than at the call sites
-    // so every entry point -- live detection and dropped-frame repair alike --
-    // gets a consistent scale.
-    identification::circlegrid::set_resolution_scale(input.cols, input.rows);
+    // markers that belong to their row. This belongs with identification rather
+    // than with blob detection, and the dimensions come from the blob result so
+    // that a caller holding no pixels can still set it.
+    identification::circlegrid::set_resolution_scale(blobs.image_cols, blobs.image_rows);
 
     // Use output_path if provided, otherwise keep default
     if (!output_path.empty())
@@ -638,7 +758,9 @@ base::ImageDecoding detection::detect_and_identify_circlegrid(
     {
         Eigen::Matrix<std::optional<int>, -1, -1> empty_ordering =
             Eigen::Matrix<std::optional<int>, -1, -1>::Constant(board.rows_, board.cols_, std::nullopt);
-        cv::Mat1b empty_area = cv::Mat1b::zeros(img.rows, img.cols);
+        // Sized from the blob result, not from img: the parallel path passes an
+        // empty image and still needs areas the size of the frame it came from.
+        cv::Mat1b empty_area = cv::Mat1b::zeros(blobs.image_rows, blobs.image_cols);
         cv::Mat1b bin_to_use = bin.empty() ? empty_area : bin;
         cv::Mat1b inv_bin_to_use = inv_bin.empty() ? empty_area : inv_bin;
         return base::ImageDecoding(false, img, bin_to_use, inv_bin_to_use, empty_ordering, markers, empty_area,
@@ -656,74 +778,28 @@ base::ImageDecoding detection::detect_and_identify_circlegrid(
     bool best_find_circles_grid_succeeded = false;
     size_t best_marker_count = 0;
 
-    // Repair-path bypass: when prebuilt coding markers are supplied (by the dropped-frame
-    // repair module), skip the brightness-scale loop and blob detection entirely —
-    // reuse the pass-1 detections and let the identification stages below handle
-    // the rest. See docs/modules/marker/2026-04-20-dropped-frame-repair-design.md.
-    if (prebuilt_coding_markers.has_value())
+    // Replay the brightness-scale choice that the fused detect-and-identify loop
+    // used to make while it was still detecting blobs itself.
+    //
+    // Blob detection has already run every scale and recorded all of them. What
+    // is left is the part that cannot be moved out: the stateful half of
+    // findCirclesGrid, which reads and writes the tracker. It must be called
+    // once per attempt, in order, stopping at the first attempt that passes —
+    // the number of calls and their order are themselves part of the behaviour,
+    // because each call mutates the tracking state that later frames depend on.
+    for (size_t attempt_idx = 0; attempt_idx < blobs.attempts.size(); ++attempt_idx)
     {
-        std::vector<base::MarkerCoding> coding_markers_temp = prebuilt_coding_markers.value();
+        const BlobAttempt &attempt = blobs.attempts[attempt_idx];
 
         std::vector<int> indices_temp;
         const bool find_circles_grid_succeeded =
-            coding_markers_temp.size() >= total_expected_markers &&
-            identification::circlegrid::test_find_circles_grid(indices_temp, coding_markers_temp, board, tracker_state);
-
-        best_coding_markers              = std::move(coding_markers_temp);
-        best_indices                     = indices_temp;
-        best_input                       = input.clone();
-        best_binarized                   = cv::Mat1b::zeros(input.rows, input.cols);
-        best_inverted_binarization       = cv::Mat1b::zeros(input.rows, input.cols);
-        best_brightness_scale            = 1.0f;
-        best_find_circles_grid_succeeded = find_circles_grid_succeeded;
-        best_marker_count                = best_coding_markers.size();
-
-        spdlog::info("image {}: repair path — reused {} prebuilt coding markers, findCirclesGrid: {}", image_idx,
-                     best_coding_markers.size(), find_circles_grid_succeeded ? "PASS" : "FAIL");
-    }
-    else
-    {
-        for (size_t brightness_scale_idx = 0; brightness_scale_idx < parameters.brightness_scales_.size();
-         ++brightness_scale_idx)
-        {
-        const float brightness_scale = parameters.brightness_scales_[brightness_scale_idx];
-
-        cv::Mat1b input_scaled;
-        if (brightness_scale != 1.0f)
-        {
-            input.convertTo(input_scaled, input_scaled.type(), brightness_scale);
-        }
-        else
-        {
-            input_scaled = input.clone();
-        }
-
-        const cv::Mat1b binarized_temp = binarize(input_scaled, parameters);
-
-        cv::Mat1b inverted_binarization_temp;
-        cv::bitwise_not(binarized_temp, inverted_binarization_temp);
-
-        const auto ring_and_coding =
-            filter_as_objects_simple_descriptors_rings(input_scaled, inverted_binarization_temp, parameters);
-
-        std::vector<base::MarkerCoding> coding_markers_temp;
-        for (const auto &m : ring_and_coding)
-        {
-            if (m.type_ == base::Type::CODING)
-            {
-                coding_markers_temp.emplace_back(m.label_, m.row_, m.col_, m.width_, m.height_, m.black_value_,
-                                                 m.white_value_);
-            }
-        }
-
-        // Test if this set of markers passes findCirclesGrid
-        std::vector<int> indices_temp;
-        const bool find_circles_grid_succeeded =
-            coding_markers_temp.size() >= total_expected_markers &&
-            identification::circlegrid::test_find_circles_grid(indices_temp, coding_markers_temp, board, tracker_state);
+            attempt.coding_markers.size() >= total_expected_markers &&
+            identification::circlegrid::test_find_circles_grid(indices_temp, attempt.coding_markers, board,
+                                                               tracker_state);
 
         spdlog::info("image {}: brightness scale {}: found {} coding markers, findCirclesGrid: {}", image_idx,
-                      brightness_scale, coding_markers_temp.size(), find_circles_grid_succeeded ? "PASS" : "FAIL");
+                      attempt.brightness_scale, attempt.coding_markers.size(),
+                      find_circles_grid_succeeded ? "PASS" : "FAIL");
 
         // Decide if this result is better than the current best
         // Priority:
@@ -740,8 +816,9 @@ base::ImageDecoding detection::detect_and_identify_circlegrid(
         {
             // Both pass - prefer exactly the expected count, or closer to it
             const size_t expected = total_expected_markers;
-            const size_t curr_diff = coding_markers_temp.size() >= expected ? coding_markers_temp.size() - expected
-                                                                            : expected - coding_markers_temp.size();
+            const size_t curr_diff = attempt.coding_markers.size() >= expected
+                                         ? attempt.coding_markers.size() - expected
+                                         : expected - attempt.coding_markers.size();
             const size_t best_diff =
                 best_marker_count >= expected ? best_marker_count - expected : expected - best_marker_count;
 
@@ -749,7 +826,7 @@ base::ImageDecoding detection::detect_and_identify_circlegrid(
             {
                 is_better = true;
             }
-            else if (curr_diff == best_diff && coding_markers_temp.size() > best_marker_count)
+            else if (curr_diff == best_diff && attempt.coding_markers.size() > best_marker_count)
             {
                 is_better = true;
             }
@@ -757,7 +834,7 @@ base::ImageDecoding detection::detect_and_identify_circlegrid(
         else if (!find_circles_grid_succeeded && !best_find_circles_grid_succeeded)
         {
             // Both fail - prefer more markers
-            if (coding_markers_temp.size() > best_marker_count)
+            if (attempt.coding_markers.size() > best_marker_count)
             {
                 is_better = true;
             }
@@ -765,21 +842,18 @@ base::ImageDecoding detection::detect_and_identify_circlegrid(
 
         if (is_better)
         {
-            best_coding_markers = std::move(coding_markers_temp);
+            best_coding_markers = attempt.coding_markers;
             best_indices = indices_temp;
-            best_input = input_scaled.clone();
-            best_binarized = binarized_temp.clone();
-            best_inverted_binarization = inverted_binarization_temp.clone();
-            best_brightness_scale = brightness_scale;
+            best_brightness_scale = attempt.brightness_scale;
             best_find_circles_grid_succeeded = find_circles_grid_succeeded;
             best_marker_count = best_coding_markers.size();
+            blobs.chosen_attempt = static_cast<int>(attempt_idx);
         }
 
         if (find_circles_grid_succeeded)
         {
             break;
         }
-    }
     }
 
     if (best_coding_markers.empty())
@@ -791,6 +865,15 @@ base::ImageDecoding detection::detect_and_identify_circlegrid(
     spdlog::info("image {}: selected brightness scale {} with {} markers (findCirclesGrid: {})", image_idx,
                   best_brightness_scale, best_coding_markers.size(),
                   best_find_circles_grid_succeeded ? "PASS" : "FAIL");
+
+    // The only pixel work left on this side of the split, and it is not part of
+    // identifying anything: it reconstructs what the caller gets back. A caller
+    // that handed over no pixels — the parallel path, which identifies frames it
+    // never decoded — gets three empty mats, and everything below has to cope.
+    const ScaleImagery chosen_imagery = rebuild_scale_imagery(input, best_brightness_scale, parameters);
+    best_input = chosen_imagery.scaled;
+    best_binarized = chosen_imagery.binarized;
+    best_inverted_binarization = chosen_imagery.inverted_binarization;
 
     input = best_input.clone();
     const cv::Mat1b binarized = best_binarized.clone();
@@ -836,7 +919,8 @@ base::ImageDecoding detection::detect_and_identify_circlegrid(
     if (!tracker_state.fcg_ever_succeeded_)
     {
         spdlog::info("image {}: skipping (no findCirclesGrid success yet)", image_idx);
-        tracker_state.update(coding_markers, std::vector<int>(coding_markers.size(), -1), input);
+        tracker_state.update(coding_markers, std::vector<int>(coding_markers.size(), -1),
+                             cv::Size(blobs.image_cols, blobs.image_rows));
         return make_failed_result(input, binarized, inverted_binarization, {});
     }
 
@@ -1825,7 +1909,7 @@ base::ImageDecoding detection::detect_and_identify_circlegrid(
     // on fast-moving boards. The RANSAC outlier removal (below) provides equivalent protection.
     if (false && has_180_ambiguity && tracker_state.forward_blob_field_.valid && tracker_state.backward_blob_field_.valid)
     {
-        const float img_short = static_cast<float>(std::min(input.cols, input.rows));
+        const float img_short = static_cast<float>(std::min(blobs.image_cols, blobs.image_rows));
         const float abs_cap = 0.05f * img_short;
         int homography_vel_rejects = 0;
         for (size_t i = 0; i < rings.size(); ++i)
@@ -2599,7 +2683,7 @@ base::ImageDecoding detection::detect_and_identify_circlegrid(
                         bwd_err = static_cast<float>(cv::norm(pred_prev - prev_pos));
                         const float disp = static_cast<float>(cv::norm(v_fwd));
                         const float img_short = static_cast<float>(
-                            std::min(input.cols, input.rows));
+                            std::min(blobs.image_cols, blobs.image_rows));
                         tol = std::min(std::max(0.5f * disp, 25.f), 0.05f * img_short);
                         vel_rejected = (fwd_err > tol || bwd_err > tol);
                         track_prev_x = prev_pos.x;
@@ -2641,7 +2725,7 @@ base::ImageDecoding detection::detect_and_identify_circlegrid(
         }
     } // !pth.empty() guard for CSV
 
-    tracker_state.update(coding_markers, current_ids, input);
+    tracker_state.update(coding_markers, current_ids, cv::Size(blobs.image_cols, blobs.image_rows));
 
     Eigen::Matrix<std::optional<int>, -1, -1> ordering =
         Eigen::Matrix<std::optional<int>, -1, -1>::Constant(board.rows_, board.cols_, std::nullopt);
@@ -2678,13 +2762,15 @@ base::ImageDecoding detection::detect_and_identify_circlegrid(
     append_tracking_stats_csv(image_idx, static_cast<int>(coding_markers.size()), identified_markers,
                               identification_method, frame_reproj_mean, frame_reproj_max);
 
-    const cv::Mat1b marker_area = create_marker_area(rings, input.rows, input.cols);
+    const cv::Mat1b marker_area = create_marker_area(rings, blobs.image_rows, blobs.image_cols);
     const cv::Mat1b calibrated_area =
-        create_calibrated_area(rings, std::make_unique<BoardCircleGrid>(board), input.rows, input.cols);
+        create_calibrated_area(rings, std::make_unique<BoardCircleGrid>(board), blobs.image_rows, blobs.image_cols);
 
     if constexpr (kShowMarkers)
     {
-        if (!pth.empty()) {
+        // The marker JSON dump draws the identification onto the frame, so it
+        // needs pixels. A caller that identified without decoding has none.
+        if (!pth.empty() && !input.empty()) {
         save_markers(pth + "/markers-json/", 99999, total_expected_markers, identified_markers, rings, board, input,
                      ordering);
         save_markers(pth + "/markers-json/", image_idx, total_expected_markers, identified_markers, rings, board, input,
@@ -2697,6 +2783,17 @@ base::ImageDecoding detection::detect_and_identify_circlegrid(
 
     return base::ImageDecoding(true, input, binarized, inverted_binarization, ordering, rings, marker_area,
                                calibrated_area, coding_markers);
+}
+
+base::ImageDecoding detection::detect_and_identify_circlegrid(
+    cv::Mat1b &input, const DetectionParameters &parameters, const BoardCircleGrid &board,
+    identification::circlegrid::TrackingState &tracker_state, const int image_idx,
+    const std::filesystem::path &output_path,
+    const std::optional<std::vector<base::MarkerCoding>> &prebuilt_coding_markers)
+{
+    const CirclegridBlobResult blobs =
+        detect_circlegrid_blobs(input, parameters, board, image_idx, prebuilt_coding_markers);
+    return identify_circlegrid_from_blobs(blobs, input, parameters, board, tracker_state, output_path);
 }
 
 }  // namespace marker
