@@ -16,6 +16,7 @@
 #include <opencv2/imgproc.hpp>
 #include <opencv2/video.hpp>
 
+#include "circles_grid_cluster_finder.hpp"
 #include "constants.hpp"
 
 namespace
@@ -2535,16 +2536,11 @@ bool circlegrid::find_circles_grid_centers(std::vector<cv::Point2f>& centers,
                       grid_params.minDistanceToAddKeypoint, grid_params.minRNGEdgeSwitchDist);
     }
 
-    bool found = false;
-
     // Try clustering first, then non-clustering
-    {
-        cv::Ptr<cv::Feature2D> blob_detector = cv::makePtr<PredetectedBlobDetector>(keypoints);
-        grid_params.gridType = board.is_asymetric_ ? cv::CirclesGridFinderParameters::ASYMMETRIC_GRID
-                                                   : cv::CirclesGridFinderParameters::SYMMETRIC_GRID;
-        found = cv::findCirclesGrid(dummy_image, pattern_size, centers,
-                                    base_flags | cv::CALIB_CB_CLUSTERING, blob_detector, grid_params);
-    }
+    std::vector<cv::Point2f> points;
+    cv::KeyPoint::convert(keypoints, points);
+    centers = find_circles_grid_by_clustering(points, board, grid_params);
+    bool found = !centers.empty();
     if (!found)
     {
         cv::Ptr<cv::Feature2D> blob_detector = cv::makePtr<PredetectedBlobDetector>(keypoints);
