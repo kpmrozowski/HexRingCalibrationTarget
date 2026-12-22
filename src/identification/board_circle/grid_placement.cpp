@@ -27,6 +27,8 @@ constexpr int kMaxOffBoard = 3;     // circles on the grid but off the board
 constexpr int kOffBoardWeight = 4;  // such a circle, in positions in view without a circle
 constexpr int kClearlyFewer = 4;    // positions without a circle by which one place beats another
 constexpr float kMaxUnexplainedShare = 0.1f;  // of the circles, that a place may leave beyond kClearlyFewer
+constexpr float kMaxUnexplainedShareExpected = 0.5f;  // the same, for a place the frame before supports
+constexpr int kMaxOffBoardExpected = 1;               // circles off the board, for such a place
 constexpr float kMaxExpectedOffset = 0.6f;    // median distance to the expected positions, in circle spacings
 constexpr float kClearlyCloser = 0.6f;        // ratio of that distance between the best and the next place
 constexpr std::size_t kMinExpected = 8;
@@ -45,6 +47,7 @@ struct Placement
 {
     int quarter_turns;
     cv::Point shift;
+    int off_board;    // circles on the grid but off the board
     int unexplained;  // board positions in view without a circle, plus circles off the board, weighted
     float offset;     // median distance to the expected positions, in circle spacings
 };
@@ -252,9 +255,9 @@ float expected_offset(const std::vector<cv::Point2f>& points, const std::vector<
     return *middle;
 }
 
-int max_unexplained_of(const std::size_t point_count)
+int max_unexplained_of(const std::size_t point_count, const float share)
 {
-    return kClearlyFewer + static_cast<int>(kMaxUnexplainedShare * static_cast<float>(point_count));
+    return kClearlyFewer + static_cast<int>(share * static_cast<float>(point_count));
 }
 
 std::vector<int> place(const SeenGrid& grid, const Placement& placement, const BoardCircleGrid& board)
@@ -312,7 +315,7 @@ std::vector<Placement> find_placements(const SeenGrid& grid, const BoardCircleGr
                 }
                 unexplained += entry->second;
             }
-            placements.push_back({quarter_turns, shift, unexplained, 0.f});
+            placements.push_back({quarter_turns, shift, static_cast<int>(off_board), unexplained, 0.f});
         }
     }
     return placements;
@@ -329,9 +332,14 @@ std::optional<Placement> choose_placement(std::vector<Placement> placements, con
                            ->unexplained;
     std::erase_if(placements, [fewest](const Placement& placement)
                   { return placement.unexplained >= fewest + kClearlyFewer; });
-    if (placements.size() == 1)
+    if (placements.size() == 1 && fewest <= max_unexplained_of(points.size(), kMaxUnexplainedShare))
     {
         return placements.front();
+    }
+    std::erase_if(placements, [](const Placement& placement) { return placement.off_board > kMaxOffBoardExpected; });
+    if (placements.empty())
+    {
+        return std::nullopt;
     }
     for (Placement& placement : placements)
     {
@@ -340,7 +348,7 @@ std::optional<Placement> choose_placement(std::vector<Placement> placements, con
     std::sort(placements.begin(), placements.end(),
               [](const Placement& left, const Placement& right) { return left.offset < right.offset; });
     if (placements.front().offset < kMaxExpectedOffset &&
-        placements.front().offset < kClearlyCloser * placements.at(1).offset)
+        (placements.size() == 1 || placements.front().offset < kClearlyCloser * placements.at(1).offset))
     {
         return placements.front();
     }
@@ -414,7 +422,7 @@ std::optional<std::vector<int>> identify_partial_grid(const std::vector<cv::Poin
     }
     starting_sets.push_back(positions_of_nearest(points, expected, board));
 
-    const int max_unexplained = max_unexplained_of(points.size());
+    const int max_unexplained = max_unexplained_of(points.size(), kMaxUnexplainedShareExpected);
     for (const std::vector<std::optional<cv::Point>>& starting : starting_sets)
     {
         const std::optional<SeenGrid> grid = see_grid(points, starting, image_size);
@@ -450,7 +458,8 @@ std::optional<std::vector<int>> confirm_ids(const std::vector<cv::Point2f>& poin
     const std::vector<Placement> placements = find_placements(*grid, board, image_size);
     const auto as_given = std::find_if(placements.begin(), placements.end(), [](const Placement& placement)
                                        { return placement.quarter_turns == 0 && placement.shift == cv::Point(0, 0); });
-    if (as_given == placements.end() || as_given->unexplained > max_unexplained_of(points.size()))
+    if (as_given == placements.end() || as_given->off_board > kMaxOffBoardExpected ||
+        as_given->unexplained > max_unexplained_of(points.size(), kMaxUnexplainedShareExpected))
     {
         return std::nullopt;
     }
