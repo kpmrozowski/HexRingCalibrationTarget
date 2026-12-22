@@ -28,10 +28,13 @@ constexpr int kOffBoardWeight = 4;  // such a circle, in positions in view witho
 constexpr int kClearlyFewer = 4;    // positions without a circle by which one place beats another
 constexpr float kMaxUnexplainedShare = 0.1f;  // of the circles, that a place may leave beyond kClearlyFewer
 constexpr float kMaxUnexplainedShareExpected = 0.5f;  // the same, for a place the frame before supports
-constexpr int kMaxOffBoardExpected = 1;               // circles off the board, for such a place
+constexpr int kMaxOffBoardIncomplete = 1;  // circles off the board, for a place with many positions left empty
 constexpr float kMaxExpectedOffset = 0.6f;    // median distance to the expected positions, in circle spacings
 constexpr float kClearlyCloser = 0.6f;        // ratio of that distance between the best and the next place
 constexpr std::size_t kMinExpected = 8;
+constexpr float kMaxFollowedOffset = 0.3f;  // from its expected position to a followed circle, in circle spacings
+constexpr std::size_t kMinFollowed = 4;
+constexpr float kMinFollowedShare = 0.75f;  // of the circles seen
 
 /// The walk's two directions as grid offsets, in half columns and rows.
 struct Basis
@@ -321,6 +324,13 @@ std::vector<Placement> find_placements(const SeenGrid& grid, const BoardCircleGr
     return placements;
 }
 
+/// Whether the circles off the board may be stray ones: they are few, or the board is complete without them.
+bool may_be_strays(const Placement& placement)
+{
+    const int empty = placement.unexplained - kOffBoardWeight * placement.off_board;
+    return placement.off_board <= kMaxOffBoardIncomplete || empty < kClearlyFewer;
+}
+
 /// The place leaving clearly the least unexplained, or among near equals the one closest to the expected positions.
 std::optional<Placement> choose_placement(std::vector<Placement> placements, const SeenGrid& grid,
                                           const std::vector<cv::Point2f>& points, const BoardCircleGrid& board,
@@ -336,7 +346,7 @@ std::optional<Placement> choose_placement(std::vector<Placement> placements, con
     {
         return placements.front();
     }
-    std::erase_if(placements, [](const Placement& placement) { return placement.off_board > kMaxOffBoardExpected; });
+    std::erase_if(placements, [](const Placement& placement) { return !may_be_strays(placement); });
     if (placements.empty())
     {
         return std::nullopt;
@@ -458,12 +468,61 @@ std::optional<std::vector<int>> confirm_ids(const std::vector<cv::Point2f>& poin
     const std::vector<Placement> placements = find_placements(*grid, board, image_size);
     const auto as_given = std::find_if(placements.begin(), placements.end(), [](const Placement& placement)
                                        { return placement.quarter_turns == 0 && placement.shift == cv::Point(0, 0); });
-    if (as_given == placements.end() || as_given->off_board > kMaxOffBoardExpected ||
+    if (as_given == placements.end() || !may_be_strays(*as_given) ||
         as_given->unexplained > max_unexplained_of(points.size(), kMaxUnexplainedShareExpected))
     {
         return std::nullopt;
     }
+    const bool is_clearly_beaten =
+        std::any_of(placements.begin(), placements.end(), [&as_given](const Placement& placement)
+                    { return placement.unexplained + kClearlyFewer <= as_given->unexplained; });
+    if (as_given->off_board > kMaxOffBoardIncomplete && is_clearly_beaten)
+    {
+        return std::nullopt;
+    }
     return place(*grid, *as_given, board);
+}
+
+std::vector<std::optional<cv::Point2f>> follow_board(const std::vector<cv::Point2f>& points,
+                                                     const std::vector<std::optional<cv::Point2f>>& expected)
+{
+    std::vector<std::optional<cv::Point2f>> followed(expected.size());
+    std::vector<float> col_offsets;
+    std::vector<float> row_offsets;
+    for (std::size_t id = 0; id < expected.size() && !points.empty(); ++id)
+    {
+        if (!expected.at(id))
+        {
+            continue;
+        }
+        float spacing = std::numeric_limits<float>::max();
+        for (std::size_t other = 0; other < expected.size(); ++other)
+        {
+            if (expected.at(other) && other != id)
+            {
+                spacing = std::min(spacing, static_cast<float>(cv::norm(*expected.at(other) - *expected.at(id))));
+            }
+        }
+        const Nearest nearest = find_nearest(points, *expected.at(id));
+        if (nearest.distance < kMaxFollowedOffset * spacing)
+        {
+            followed.at(id) = points.at(nearest.point_index);
+            col_offsets.push_back(followed.at(id)->x - expected.at(id)->x);
+            row_offsets.push_back(followed.at(id)->y - expected.at(id)->y);
+        }
+    }
+    if (col_offsets.size() < kMinFollowed || col_offsets.size() < kMinFollowedShare * points.size())
+    {
+        return {};
+    }
+    const auto middle = static_cast<std::ptrdiff_t>(col_offsets.size() / 2);
+    std::nth_element(col_offsets.begin(), col_offsets.begin() + middle, col_offsets.end());
+    std::nth_element(row_offsets.begin(), row_offsets.begin() + middle, row_offsets.end());
+    const cv::Point2f motion(col_offsets.at(middle), row_offsets.at(middle));
+    std::transform(expected.begin(), expected.end(), followed.begin(), followed.begin(),
+                   [&motion](const std::optional<cv::Point2f>& position, const std::optional<cv::Point2f>& circle)
+                   { return circle || !position ? circle : std::optional(*position + motion); });
+    return followed;
 }
 
 }  // namespace identification::circlegrid

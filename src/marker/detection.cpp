@@ -782,10 +782,9 @@ std::vector<cv::Point2f> centres_of(const std::vector<base::MarkerCoding> &marke
     return centres;
 }
 
-/// Global id per marker of a partly visible board, or nothing when most markers would stay without one.
-std::optional<std::vector<int>> identify_partly_visible_board(
-    const std::vector<base::MarkerCoding> &markers, const BoardCircleGrid &board, const cv::Size &image_size,
-    const identification::circlegrid::TrackingState &tracker_state)
+/// Position per global id in the current frame, for the ids tracked until recently.
+std::vector<std::optional<cv::Point2f>> expected_positions(
+    const BoardCircleGrid &board, const identification::circlegrid::TrackingState &tracker_state)
 {
     constexpr int kMaxTrackAge = 3;
     std::vector<std::optional<cv::Point2f>> expected(static_cast<std::size_t>(board.rows_) * board.cols_);
@@ -796,6 +795,31 @@ std::optional<std::vector<int>> identify_partly_visible_board(
             expected.at(global_id) = tracker_state.predict_position(global_id, tracker_state.frame_counter_);
         }
     }
+    return expected;
+}
+
+/// Moves the tracks to where the board was followed to, without giving the frame's markers any ids.
+void move_tracks(identification::circlegrid::TrackingState &tracker_state,
+                 const std::vector<std::optional<cv::Point2f>> &positions)
+{
+    std::vector<base::MarkerCoding> markers;
+    std::vector<int> global_ids;
+    for (std::size_t global_id = 0; global_id < positions.size(); ++global_id)
+    {
+        if (positions.at(global_id))
+        {
+            markers.emplace_back(0, positions.at(global_id)->y, positions.at(global_id)->x, 0, 0, 0.f, 0.f);
+            global_ids.push_back(static_cast<int>(global_id));
+        }
+    }
+    tracker_state.update_tracks(markers, global_ids);
+}
+
+/// Global id per marker of a partly visible board, or nothing when most markers would stay without one.
+std::optional<std::vector<int>> identify_partly_visible_board(
+    const std::vector<base::MarkerCoding> &markers, const BoardCircleGrid &board, const cv::Size &image_size,
+    const std::vector<std::optional<cv::Point2f>> &expected)
+{
     std::optional<std::vector<int>> ids =
         identification::circlegrid::identify_partial_grid(centres_of(markers), board, image_size, expected);
     if (ids && 2 * std::count(ids->begin(), ids->end(), -1) > static_cast<std::ptrdiff_t>(ids->size()))
@@ -1057,12 +1081,17 @@ base::ImageDecoding detection::identify_circlegrid_from_blobs(
         return make_failed_result(input, binarized, inverted_binarization);
     }
 
+    const std::vector<std::optional<cv::Point2f>> expected = expected_positions(board, tracker_state);
     const std::optional<std::vector<int>> partial_ids =
         best_find_circles_grid_succeeded
             ? std::nullopt
             : identify_partly_visible_board(coding_markers, board, cv::Size(blobs.image_cols, blobs.image_rows),
-                                            tracker_state);
+                                            expected);
     const bool primary_succeeded = best_find_circles_grid_succeeded || partial_ids.has_value();
+    const std::vector<std::optional<cv::Point2f>> followed =
+        primary_succeeded || !board.is_asymetric_
+            ? std::vector<std::optional<cv::Point2f>>{}
+            : identification::circlegrid::follow_board(centres_of(coding_markers), expected);
     std::string identification_method = best_find_circles_grid_succeeded ? "findCirclesGrid"
                                         : partial_ids.has_value()        ? "latticeWalk"
                                                                          : "none";
@@ -1136,7 +1165,7 @@ base::ImageDecoding detection::identify_circlegrid_from_blobs(
         // detector that has decided the state is untrustworthy.
         const float identified_ratio = static_cast<float>(tracking_result.matched_count)
             / std::max(1.f, static_cast<float>(coding_markers.size()));
-        if (tracking_result.matched_count <= primary_identified && identified_ratio < 0.25f)
+        if (tracking_result.matched_count <= primary_identified && identified_ratio < 0.25f && followed.empty())
         {
             spdlog::warn("image {}: tracker diverged (matched={}, ratio={:.2f}, avg_cost={:.1f}), resetting state",
                           image_idx, tracking_result.matched_count, identified_ratio, tracking_result.avg_cost);
@@ -2944,6 +2973,10 @@ base::ImageDecoding detection::identify_circlegrid_from_blobs(
         }
     } // !pth.empty() guard for CSV
 
+    if (std::none_of(current_ids.begin(), current_ids.end(), [](const int global_id) { return global_id >= 0; }))
+    {
+        move_tracks(tracker_state, followed);
+    }
     tracker_state.update(coding_markers, current_ids, cv::Size(blobs.image_cols, blobs.image_rows));
 
     Eigen::Matrix<std::optional<int>, -1, -1> ordering =

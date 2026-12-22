@@ -46,4 +46,13 @@ std::optional<std::vector<int>> identify_partial_grid(const std::vector<cv::Poin
 std::optional<std::vector<int>> confirm_ids(const std::vector<cv::Point2f>& points, const std::vector<int>& ids,
                                             const BoardCircleGrid& board, const cv::Size& image_size);
 
+/// \brief Follow the board into an image showing too little of it to identify.
+///
+/// \param points   detected circle centres, in pixels
+/// \param expected where each global id is expected in this image, from the frame before; empty when unknown
+/// \return where each expected id is now: at its circle, or moved along with the others where none is seen. Empty when
+///         most circles lie off the expected positions.
+std::vector<std::optional<cv::Point2f>> follow_board(const std::vector<cv::Point2f>& points,
+                                                     const std::vector<std::optional<cv::Point2f>>& expected);
+
 }  // namespace identification::circlegrid
