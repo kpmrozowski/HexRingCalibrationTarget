@@ -49,7 +49,7 @@
 
 #include <opencv2/imgproc.hpp>
 
-#include "lattice_walk.hpp"
+#include "grid_placement.hpp"
 
 namespace identification::circlegrid
 {

@@ -23,6 +23,10 @@ struct DetectionParameters
 
     float interia_ratio_ = 0.4f;
 
+    // Limits for circle-grid blobs that are filled ellipses; the edge length is relative to maximal_edge_length_ring_.
+    float extreme_interia_ratio_ = 0.15f;
+    float extreme_edge_length_scale_ = 2.0f;
+
     float min_difference_scale_ = 1.5f;  // at least 20% brighterr
 
     float edge_average_difference_allowed = 0.5f;

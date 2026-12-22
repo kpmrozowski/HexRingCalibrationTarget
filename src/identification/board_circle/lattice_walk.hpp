@@ -1,27 +1,58 @@
 #pragma once
 
+#include <map>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include <opencv2/core.hpp>
 
-#include "board.hpp"
-
 namespace identification::circlegrid
 {
 
-/// \brief Order the circles of a fully visible asymmetric grid without assuming straight rows.
+struct CellLess
+{
+    bool operator()(const cv::Point& left, const cv::Point& right) const
+    {
+        return std::pair(left.x, left.y) < std::pair(right.x, right.y);
+    }
+};
+
+/// Index of the circle at each visited cell. Cells count steps along two lattice directions from the start circle.
+using PointAt = std::map<cv::Point, std::size_t, CellLess>;
+
+struct Walk
+{
+    PointAt point_at;
+    bool is_clockwise;  // the second lattice direction lies clockwise of the first, as seen in the image
+};
+
+struct Nearest
+{
+    std::size_t point_index;
+    float distance;
+};
+
+Nearest find_nearest(const std::vector<cv::Point2f>& points, const cv::Point2f& position);
+
+/// \brief Give circles of a grid relative positions, without assuming straight rows.
 ///
 /// Steps from circle to neighbouring circle, predicting each from the circles already visited around it, so lens
-/// distortion that bends the board's edges does not matter. The grid is accepted only when the visited positions are exactly the board's positions.
+/// distortion that bends the grid does not matter. Circles that no prediction reaches are left out.
 ///
-/// \param points detected circle centres, in pixels; stray ones are skipped, unless close to the points' mean, where
-///               the walk starts and a stray makes it fail
-/// \param board  board geometry
-/// \return one centre per board position in id order, or nothing when the circles do not form the whole board.
-///         A board that looks the same turned by 180 degrees is returned with its rows pointing to the image's left, as
-///         OpenCV's clustering finder returns it.
-std::optional<std::vector<cv::Point2f>> order_full_grid(const std::vector<cv::Point2f>& points,
-                                                        const BoardCircleGrid& board);
+/// \param points detected circle centres, in pixels
+/// \param start  circle to start from; its two nearest neighbours must be detected
+std::optional<Walk> walk_lattice(const std::vector<cv::Point2f>& points, std::size_t start);
+
+/// Position of a cell, in pixels, from a surface fitted to the closest visited circles other than its own.
+std::optional<cv::Point2f> predict_cell(const std::vector<cv::Point2f>& points, const PointAt& point_at,
+                                        const cv::Point& cell);
+
+/// Remove, worst first, circles that lie away from where the circles around them predict their cell.
+void drop_misplaced(const std::vector<cv::Point2f>& points, PointAt& point_at);
+
+/// Distance, in pixels, from a position to the closest circle in a cell next to `cell`.
+float distance_to_neighbours(const std::vector<cv::Point2f>& points, const PointAt& point_at, const cv::Point& cell,
+                             const cv::Point2f& position);
 
 }  // namespace identification::circlegrid

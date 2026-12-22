@@ -1,0 +1,434 @@
+#include "grid_placement.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <iterator>
+#include <limits>
+#include <numeric>
+#include <set>
+
+#include <opencv2/core.hpp>
+
+#include "board_view.hpp"
+#include "lattice_walk.hpp"
+
+namespace identification::circlegrid
+{
+namespace
+{
+
+constexpr int kMaxBasisExtent = 3;  // longest grid offset, in half columns or rows, a walk's direction may span
+constexpr int kCellArea = 2;        // half columns times rows per circle
+constexpr float kGoodWalkShare = 0.9f;
+constexpr int kMaxStarts = 6;
+constexpr float kCertainMedianError = 0.03f;  // of a seen grid, in circle spacings
+constexpr int kMaxOffBoard = 3;               // circles on the grid but off the board
+constexpr int kClearlyFewer = 4;              // unexplained circles and positions by which one place beats another
+constexpr float kMaxExpectedOffset = 0.6f;    // median distance to the expected positions, in circle spacings
+constexpr float kClearlyCloser = 0.6f;        // ratio of that distance between the best and the next place
+constexpr std::size_t kMinExpected = 8;
+
+/// The walk's two directions as grid offsets, in half columns and rows.
+struct Basis
+{
+    cv::Point first;
+    cv::Point second;
+
+    cv::Point operator()(const cv::Point& cell) const { return cell.x * first + cell.y * second; }
+};
+
+/// A quarter-turn count and a shift that take grid positions onto the board.
+struct Placement
+{
+    int quarter_turns;
+    cv::Point shift;
+    int unexplained;  // circles off the board, plus board positions in view without a circle
+    float offset;     // median distance to the expected positions, in circle spacings
+};
+
+cv::Point turn(const cv::Point& position, const int quarter_turns)
+{
+    switch (quarter_turns)
+    {
+        case 1:
+            return {-position.y, position.x};
+        case 2:
+            return {-position.x, -position.y};
+        case 3:
+            return {position.y, -position.x};
+        default:
+            return position;
+    }
+}
+
+std::optional<int> id_at(const cv::Point& position, const BoardCircleGrid& board)
+{
+    if (position.y < 0 || position.y >= board.rows_)
+    {
+        return std::nullopt;
+    }
+    const int half_cols = position.x - position.y % 2;
+    if (half_cols < 0 || half_cols % 2 != 0 || half_cols / 2 >= board.cols_)
+    {
+        return std::nullopt;
+    }
+    return position.y * board.cols_ + half_cols / 2;
+}
+
+cv::Point position_of(const int id, const BoardCircleGrid& board)
+{
+    const int row = id / board.cols_;
+    return {2 * (id % board.cols_) + row % 2, row};
+}
+
+/// The position closest to the mean of all.
+cv::Point middle_of(const std::set<cv::Point, CellLess>& positions)
+{
+    const cv::Point sum = std::accumulate(positions.begin(), positions.end(), cv::Point(0, 0));
+    const cv::Point2d mean = cv::Point2d(sum) / static_cast<double>(positions.size());
+    return *std::min_element(positions.begin(), positions.end(), [&mean](const cv::Point& left, const cv::Point& right)
+                             { return cv::norm(cv::Point2d(left) - mean) < cv::norm(cv::Point2d(right) - mean); });
+}
+
+/// Every pair of grid offsets the walk's directions may stand for, the shortest first.
+std::vector<Basis> find_bases(const bool is_clockwise)
+{
+    std::vector<cv::Point> offsets;
+    for (int rows = -kMaxBasisExtent; rows <= kMaxBasisExtent; ++rows)
+    {
+        for (int half_cols = -kMaxBasisExtent; half_cols <= kMaxBasisExtent; ++half_cols)
+        {
+            if ((rows + half_cols) % 2 == 0)
+            {
+                offsets.emplace_back(half_cols, rows);
+            }
+        }
+    }
+    const int signed_area = is_clockwise ? kCellArea : -kCellArea;
+    std::vector<Basis> bases;
+    for (const cv::Point& first : offsets)
+    {
+        for (const cv::Point& second : offsets)
+        {
+            if (first.cross(second) == signed_area)
+            {
+                bases.push_back({first, second});
+            }
+        }
+    }
+    std::stable_sort(bases.begin(), bases.end(),
+                     [](const Basis& left, const Basis& right)
+                     {
+                         return left.first.dot(left.first) + left.second.dot(left.second) <
+                                right.first.dot(right.first) + right.second.dot(right.second);
+                     });
+    return bases;
+}
+
+std::vector<std::vector<cv::Point2f>> order_on_board(const std::vector<cv::Point2f>& points, const Walk& walk,
+                                                     const BoardCircleGrid& board)
+{
+    std::vector<std::vector<cv::Point2f>> orders;
+    for (const Basis& basis : find_bases(walk.is_clockwise))
+    {
+        cv::Point low(std::numeric_limits<int>::max(), std::numeric_limits<int>::max());
+        for (const auto& [cell, point_index] : walk.point_at)
+        {
+            const cv::Point position = basis(cell);
+            low = cv::Point(std::min(low.x, position.x), std::min(low.y, position.y));
+        }
+        std::vector<cv::Point2f> centres(walk.point_at.size());
+        const bool is_whole_board = std::all_of(walk.point_at.begin(), walk.point_at.end(),
+                                                [&centres, &points, &basis, &low, &board](const auto& entry)
+                                                {
+                                                    const std::optional<int> id = id_at(basis(entry.first) - low, board);
+                                                    if (id)
+                                                    {
+                                                        centres.at(*id) = points.at(entry.second);
+                                                    }
+                                                    return id.has_value();
+                                                });
+        if (is_whole_board)
+        {
+            orders.push_back(std::move(centres));
+        }
+    }
+    return orders;
+}
+
+std::optional<Walk> find_longest_walk(const std::vector<cv::Point2f>& points)
+{
+    const cv::Scalar mean = cv::mean(points);
+    const cv::Point2f centre(static_cast<float>(mean[0]), static_cast<float>(mean[1]));
+    std::vector<std::size_t> starts(points.size());
+    std::iota(starts.begin(), starts.end(), 0);
+    std::sort(starts.begin(), starts.end(), [&points, &centre](const std::size_t left, const std::size_t right)
+              { return cv::norm(points.at(left) - centre) < cv::norm(points.at(right) - centre); });
+    starts.resize(std::min<std::size_t>(starts.size(), kMaxStarts));
+
+    std::optional<Walk> longest;
+    for (const std::size_t start : starts)
+    {
+        const std::optional<Walk> walk = walk_lattice(points, start);
+        if (walk && (!longest || walk->point_at.size() > longest->point_at.size()))
+        {
+            longest = walk;
+        }
+        if (longest && longest->point_at.size() >= kGoodWalkShare * points.size())
+        {
+            break;
+        }
+    }
+    if (longest)
+    {
+        drop_misplaced(points, longest->point_at);
+    }
+    return longest;
+}
+
+/// The walked circles as one grid, trying what the walk's directions may stand for until one clearly fits.
+std::optional<SeenGrid> see_walked_grid(const std::vector<cv::Point2f>& points, const Walk& walk,
+                                        const cv::Size& image_size)
+{
+    std::optional<SeenGrid> best;
+    std::vector<Basis> tried;
+    for (const Basis& basis : find_bases(walk.is_clockwise))
+    {
+        const bool is_turned_repeat = std::any_of(tried.begin(), tried.end(),
+                                                  [&basis](const Basis& earlier)
+                                                  {
+                                                      const std::array<int, 3> turns{1, 2, 3};
+                                                      return std::any_of(turns.begin(), turns.end(),
+                                                                         [&basis, &earlier](const int turns_made)
+                                                                         {
+                                                                             return turn(earlier.first, turns_made) ==
+                                                                                        basis.first &&
+                                                                                    turn(earlier.second, turns_made) ==
+                                                                                        basis.second;
+                                                                         });
+                                                  });
+        if (is_turned_repeat)
+        {
+            continue;
+        }
+        tried.push_back(basis);
+        std::vector<std::optional<cv::Point>> positions(points.size());
+        for (const auto& [cell, point_index] : walk.point_at)
+        {
+            positions.at(point_index) = basis(cell);
+        }
+        std::optional<SeenGrid> grid = see_grid(points, positions, image_size);
+        if (grid && (!best || grid->median_error < best->median_error))
+        {
+            best = std::move(grid);
+        }
+        if (best && best->median_error < kCertainMedianError)
+        {
+            break;
+        }
+    }
+    return best;
+}
+
+/// Median distance, in circle spacings, between the circles and where their ids are expected.
+float expected_offset(const std::vector<cv::Point2f>& points, const std::vector<int>& ids,
+                      const std::vector<std::optional<cv::Point2f>>& expected)
+{
+    std::vector<float> offsets;
+    for (std::size_t point_index = 0; point_index < points.size(); ++point_index)
+    {
+        const int id = ids.at(point_index);
+        if (id < 0 || static_cast<std::size_t>(id) >= expected.size() || !expected.at(id))
+        {
+            continue;
+        }
+        float spacing = std::numeric_limits<float>::max();
+        for (std::size_t other = 0; other < points.size(); ++other)
+        {
+            if (other != point_index)
+            {
+                spacing = std::min(spacing, static_cast<float>(cv::norm(points.at(other) - points.at(point_index))));
+            }
+        }
+        offsets.push_back(static_cast<float>(cv::norm(points.at(point_index) - *expected.at(id))) / spacing);
+    }
+    if (offsets.size() < kMinExpected)
+    {
+        return std::numeric_limits<float>::max();
+    }
+    const auto middle = offsets.begin() + static_cast<std::ptrdiff_t>(offsets.size() / 2);
+    std::nth_element(offsets.begin(), middle, offsets.end());
+    return *middle;
+}
+
+std::vector<int> place(const SeenGrid& grid, const Placement& placement, const BoardCircleGrid& board)
+{
+    std::vector<int> ids;
+    ids.reserve(grid.positions.size());
+    std::transform(grid.positions.begin(), grid.positions.end(), std::back_inserter(ids),
+                   [&placement, &board](const std::optional<cv::Point>& position)
+                   {
+                       return position ? id_at(turn(*position, placement.quarter_turns) + placement.shift, board)
+                                             .value_or(-1)
+                                       : -1;
+                   });
+    return ids;
+}
+
+/// Every place that keeps the grid's circles on the board, but for a few.
+std::vector<Placement> find_placements(const SeenGrid& grid, const BoardCircleGrid& board, const cv::Size& image_size)
+{
+    std::set<cv::Point, CellLess> taken;
+    for (const std::optional<cv::Point>& position : grid.positions)
+    {
+        if (position)
+        {
+            taken.insert(*position);
+        }
+    }
+    const cv::Point anchor = middle_of(taken);
+    std::map<cv::Point, bool, CellLess> in_view;
+    std::vector<Placement> placements;
+    for (int quarter_turns = 0; quarter_turns < 4; ++quarter_turns)
+    {
+        for (int anchor_id = 0; anchor_id < board.rows_ * board.cols_; ++anchor_id)
+        {
+            const cv::Point shift = position_of(anchor_id, board) - turn(anchor, quarter_turns);
+            const auto off_board =
+                std::count_if(taken.begin(), taken.end(), [&board, &shift, quarter_turns](const cv::Point& position)
+                              { return !id_at(turn(position, quarter_turns) + shift, board); });
+            if (off_board > kMaxOffBoard)
+            {
+                continue;
+            }
+            int unexplained = static_cast<int>(off_board);
+            for (int id = 0; id < board.rows_ * board.cols_; ++id)
+            {
+                const cv::Point position = turn(position_of(id, board) - shift, (4 - quarter_turns) % 4);
+                if (taken.contains(position))
+                {
+                    continue;
+                }
+                const auto [entry, is_new] = in_view.try_emplace(position, false);
+                if (is_new)
+                {
+                    entry->second = is_in_view(grid.view, position, image_size);
+                }
+                unexplained += entry->second;
+            }
+            placements.push_back({quarter_turns, shift, unexplained, 0.f});
+        }
+    }
+    return placements;
+}
+
+/// The place leaving clearly the least unexplained, or among near equals the one closest to the expected positions.
+std::optional<Placement> choose_placement(std::vector<Placement> placements, const SeenGrid& grid,
+                                          const std::vector<cv::Point2f>& points, const BoardCircleGrid& board,
+                                          const std::vector<std::optional<cv::Point2f>>& expected)
+{
+    if (placements.empty())
+    {
+        return std::nullopt;
+    }
+    const int fewest = std::min_element(placements.begin(), placements.end(),
+                                        [](const Placement& left, const Placement& right)
+                                        { return left.unexplained < right.unexplained; })
+                           ->unexplained;
+    std::erase_if(placements, [fewest](const Placement& placement)
+                  { return placement.unexplained >= fewest + kClearlyFewer; });
+    if (placements.size() == 1)
+    {
+        return placements.front();
+    }
+    for (Placement& placement : placements)
+    {
+        placement.offset = expected_offset(points, place(grid, placement, board), expected);
+    }
+    std::sort(placements.begin(), placements.end(),
+              [](const Placement& left, const Placement& right) { return left.offset < right.offset; });
+    if (placements.front().offset < kMaxExpectedOffset &&
+        placements.front().offset < kClearlyCloser * placements.at(1).offset)
+    {
+        return placements.front();
+    }
+    return std::nullopt;
+}
+
+/// The board position expected closest to each circle, when no other circle is closer to it.
+std::vector<std::optional<cv::Point>> positions_of_nearest(const std::vector<cv::Point2f>& points,
+                                                           const std::vector<std::optional<cv::Point2f>>& expected,
+                                                           const BoardCircleGrid& board)
+{
+    std::vector<std::optional<cv::Point>> positions(points.size());
+    std::vector<float> distances(points.size(), std::numeric_limits<float>::max());
+    for (std::size_t id = 0; id < expected.size(); ++id)
+    {
+        if (!expected.at(id))
+        {
+            continue;
+        }
+        const Nearest nearest = find_nearest(points, *expected.at(id));
+        if (nearest.distance < distances.at(nearest.point_index))
+        {
+            distances.at(nearest.point_index) = nearest.distance;
+            positions.at(nearest.point_index) = position_of(static_cast<int>(id), board);
+        }
+    }
+    return positions;
+}
+
+}  // namespace
+
+std::optional<std::vector<cv::Point2f>> order_full_grid(const std::vector<cv::Point2f>& points,
+                                                        const BoardCircleGrid& board)
+{
+    const std::size_t total = static_cast<std::size_t>(board.rows_) * board.cols_;
+    if (!board.is_asymetric_ || points.size() < total)
+    {
+        return std::nullopt;
+    }
+    const cv::Scalar mean = cv::mean(points);
+    const cv::Point2f centre(static_cast<float>(mean[0]), static_cast<float>(mean[1]));
+    const std::optional<Walk> walk = walk_lattice(points, find_nearest(points, centre).point_index);
+    if (!walk || walk->point_at.size() != total)
+    {
+        return std::nullopt;
+    }
+    const std::vector<std::vector<cv::Point2f>> orders = order_on_board(points, *walk, board);
+    if (orders.empty())
+    {
+        return std::nullopt;
+    }
+    const std::size_t row_end = board.cols_ - 1;
+    return *std::min_element(orders.begin(), orders.end(), [row_end](const auto& left, const auto& right)
+                             { return left.at(row_end).x - left.front().x < right.at(row_end).x - right.front().x; });
+}
+
+std::optional<std::vector<int>> identify_partial_grid(const std::vector<cv::Point2f>& points,
+                                                      const BoardCircleGrid& board, const cv::Size& image_size,
+                                                      const std::vector<std::optional<cv::Point2f>>& expected)
+{
+    const std::size_t min_circles = 1 + std::max(board.rows_, board.cols_);
+    if (!board.is_asymetric_ || points.size() < min_circles)
+    {
+        return std::nullopt;
+    }
+    const std::optional<Walk> walk = find_longest_walk(points);
+    std::optional<SeenGrid> grid =
+        walk && walk->point_at.size() >= min_circles ? see_walked_grid(points, *walk, image_size) : std::nullopt;
+    if (!grid)
+    {
+        grid = see_grid(points, positions_of_nearest(points, expected, board), image_size);
+    }
+    if (!grid)
+    {
+        return std::nullopt;
+    }
+    const std::optional<Placement> placement =
+        choose_placement(find_placements(*grid, board, image_size), *grid, points, board, expected);
+    return placement ? std::optional(place(*grid, *placement, board)) : std::nullopt;
+}
+
+}  // namespace identification::circlegrid

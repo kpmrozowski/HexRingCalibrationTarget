@@ -16,7 +16,9 @@ set(LIB_SRCS
     marker/repair_dropped_neighbors.cpp
     marker/symmetries.cpp
     marker/thresholds.cpp
+    identification/board_circle/board_view.cpp
     identification/board_circle/circles_grid_cluster_finder.cpp
+    identification/board_circle/grid_placement.cpp
     identification/board_circle/identification_circle.cpp
     identification/board_circle/lattice_walk.cpp
     identification/board_hex/filtering.cpp

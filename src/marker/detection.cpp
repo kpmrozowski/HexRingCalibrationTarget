@@ -15,6 +15,7 @@
 #include "thresholds.hpp"
 
 #include "debug.hpp"
+#include "identification/board_circle/grid_placement.hpp"
 #include "identification/board_circle/identification_circle.hpp"
 #include "identification/identification.hpp"
 #include "symmetries.hpp"
@@ -175,8 +176,62 @@ std::vector<base::MarkerUnidentified> filter_as_objects_simple_descriptors_cores
     return markers;
 }
 
+/// Whether a component fills an ellipse: its area equals that of the ellipse with the same second moments.
+bool is_filled_ellipse(const cv::Mat1i &labels, const cv::Mat1i &stats, const cv::Mat1d &centroid, const int object_idx)
+{
+    constexpr double kMaxAreaError = 0.03;
+    const cv::Rect box(stats(object_idx, cv::CC_STAT_LEFT), stats(object_idx, cv::CC_STAT_TOP),
+                       stats(object_idx, cv::CC_STAT_WIDTH), stats(object_idx, cv::CC_STAT_HEIGHT));
+    double col_col = 0.0;
+    double col_row = 0.0;
+    double row_row = 0.0;
+    for (int row = box.y; row < box.y + box.height; ++row)
+    {
+        for (int col = box.x; col < box.x + box.width; ++col)
+        {
+            if (labels(row, col) == object_idx)
+            {
+                const double col_offset = col - centroid(object_idx, 0);
+                const double row_offset = row - centroid(object_idx, 1);
+                col_col += col_offset * col_offset;
+                col_row += col_offset * row_offset;
+                row_row += row_offset * row_offset;
+            }
+        }
+    }
+    const double area = stats(object_idx, cv::CC_STAT_AREA);
+    const double determinant = (col_col / area) * (row_row / area) - (col_row / area) * (col_row / area);
+    const double ellipse_area = 4.0 * CV_PI * std::sqrt(std::max(determinant, 0.0));
+    return std::abs(area - ellipse_area) < kMaxAreaError * area;
+}
+
+/// Whether light is met in all four image directions between a dark centre and `reach` columns and rows from it.
+bool is_dark_in_light(const cv::Mat1b &image, const cv::Point &centre, const cv::Size &reach, const float min_contrast)
+{
+    const cv::Rect frame(0, 0, image.cols, image.rows);
+    const float inside = std::max<float>(image(centre), 1.f);
+    const std::array<cv::Point, 4> directions{cv::Point(1, 0), cv::Point(-1, 0), cv::Point(0, 1), cv::Point(0, -1)};
+    return std::all_of(directions.begin(), directions.end(),
+                       [&image, &centre, &reach, &frame, inside, min_contrast](const cv::Point &direction)
+                       {
+                           const int length = direction.x != 0 ? reach.width : reach.height;
+                           for (int step = 1; step <= length; ++step)
+                           {
+                               const cv::Point position = centre + step * direction;
+                               if (frame.contains(position) && image(position) > min_contrast * inside)
+                               {
+                                   return true;
+                               }
+                           }
+                           return false;
+                       });
+}
+
+/// \param accept_extreme_ellipses also accept filled ellipses larger or flatter than the parameters allow, or with
+///                                something darker than themselves close by
 std::vector<base::MarkerUnidentified> filter_as_objects_simple_descriptors_rings(
-    cv::Mat1b &input, cv::Mat1b &binarized, const marker::DetectionParameters &parameters)
+    cv::Mat1b &input, cv::Mat1b &binarized, const marker::DetectionParameters &parameters,
+    const bool accept_extreme_ellipses = false)
 {
     cv::Mat1i labels, stats;
     cv::Mat1d centroid;
@@ -211,31 +266,42 @@ std::vector<base::MarkerUnidentified> filter_as_objects_simple_descriptors_rings
 
         const int pixel_area = stats(object_idx, cv::CC_STAT_AREA);
 
-        if (pixel_area > parameters.maximal_pixel_count_ring_ || pixel_area < parameters.minimal_pixel_count_ring_)
+        if (pixel_area < parameters.minimal_pixel_count_ring_)
         {
             continue;
         }
 
         const int longest = std::max(stats(object_idx, cv::CC_STAT_HEIGHT), stats(object_idx, cv::CC_STAT_WIDTH));
-
-        if (longest > parameters.maximal_edge_length_ring_)
-        {
-            continue;
-        }
         const int shorter = std::min(stats(object_idx, cv::CC_STAT_HEIGHT), stats(object_idx, cv::CC_STAT_WIDTH));
 
         // we compute biased estimate as for object of size 3-5 pixels single pixel of error can invalidly reject sample
         const float biased_obj_interia_ratio = float(shorter + 1) / float(longest + 1);
-        if (parameters.interia_ratio_ > biased_obj_interia_ratio)
+        const bool is_ordinary = pixel_area <= parameters.maximal_pixel_count_ring_ &&
+                                 longest <= parameters.maximal_edge_length_ring_ &&
+                                 biased_obj_interia_ratio >= parameters.interia_ratio_;
+        const bool is_extreme_ellipse =
+            !is_ordinary && accept_extreme_ellipses &&
+            longest <= parameters.extreme_edge_length_scale_ * parameters.maximal_edge_length_ring_ &&
+            biased_obj_interia_ratio >= parameters.extreme_interia_ratio_ &&
+            is_filled_ellipse(labels, stats, centroid, object_idx);
+        if (!is_ordinary && !is_extreme_ellipse)
         {
             continue;
         }
 
-        const auto type = marker::symetries::test_intensities_values_and_symmetries_rings(
+        auto type = marker::symetries::test_intensities_values_and_symmetries_rings(
             input, centroid(object_idx, 1), centroid(object_idx, 0),
             stats(object_idx, cv::CC_STAT_WIDTH) * parameters.reduction_in_edge_length_ring_,
             stats(object_idx, cv::CC_STAT_HEIGHT) * parameters.reduction_in_edge_length_ring_,
             parameters.min_difference_scale_);
+        if (type != base::Difference::OUTER_BRIGHTER && accept_extreme_ellipses &&
+            is_filled_ellipse(labels, stats, centroid, object_idx) &&
+            is_dark_in_light(input, cv::Point(cvRound(centroid(object_idx, 0)), cvRound(centroid(object_idx, 1))),
+                             cv::Size(stats(object_idx, cv::CC_STAT_WIDTH), stats(object_idx, cv::CC_STAT_HEIGHT)),
+                             parameters.min_difference_scale_))
+        {
+            type = base::Difference::OUTER_BRIGHTER;
+        }
 
         switch (type)
         {
@@ -678,6 +744,64 @@ void detection::BlobAttempt::set_markers(const std::vector<base::MarkerCoding> &
     }
 }
 
+namespace
+{
+
+/// The attempt with the most markers, plus the markers only the other attempts found.
+detection::BlobAttempt merge_attempts(const std::vector<detection::BlobAttempt> &attempts)
+{
+    const auto fullest = std::max_element(attempts.begin(), attempts.end(), [](const auto &left, const auto &right)
+                                          { return left.marker_count() < right.marker_count(); });
+    std::vector<base::MarkerCoding> markers = fullest->to_markers();
+    for (const detection::BlobAttempt &attempt : attempts)
+    {
+        for (const base::MarkerCoding &candidate : attempt.to_markers())
+        {
+            const bool is_known =
+                std::any_of(markers.begin(), markers.end(), [&candidate](const base::MarkerCoding &marker)
+                            { return 2.f * std::abs(marker.col_ - candidate.col_) < marker.width_ring_ &&
+                                     2.f * std::abs(marker.row_ - candidate.row_) < marker.height_ring_; });
+            if (!is_known)
+            {
+                markers.push_back(candidate);
+            }
+        }
+    }
+    detection::BlobAttempt merged;
+    merged.brightness_scale = fullest->brightness_scale;
+    merged.set_markers(markers);
+    return merged;
+}
+
+/// Global id per marker of a partly visible board, or nothing when most markers would stay without one.
+std::optional<std::vector<int>> identify_partly_visible_board(
+    const std::vector<base::MarkerCoding> &markers, const BoardCircleGrid &board, const cv::Size &image_size,
+    const identification::circlegrid::TrackingState &tracker_state)
+{
+    constexpr int kMaxTrackAge = 3;
+    std::vector<std::optional<cv::Point2f>> expected(static_cast<std::size_t>(board.rows_) * board.cols_);
+    for (const auto &[global_id, track] : tracker_state.tracks_)
+    {
+        if (tracker_state.frame_counter_ - track.last_seen_frame <= kMaxTrackAge)
+        {
+            expected.at(global_id) = tracker_state.predict_position(global_id, tracker_state.frame_counter_);
+        }
+    }
+    std::vector<cv::Point2f> points;
+    points.reserve(markers.size());
+    std::transform(markers.begin(), markers.end(), std::back_inserter(points),
+                   [](const base::MarkerCoding &marker) { return cv::Point2f(marker.col_, marker.row_); });
+    std::optional<std::vector<int>> ids =
+        identification::circlegrid::identify_partial_grid(points, board, image_size, expected);
+    if (ids && 2 * std::count(ids->begin(), ids->end(), -1) > static_cast<std::ptrdiff_t>(ids->size()))
+    {
+        return std::nullopt;
+    }
+    return ids;
+}
+
+}  // namespace
+
 detection::CirclegridBlobResult detection::detect_circlegrid_blobs(
     const cv::Mat1b &input, const DetectionParameters &parameters, const BoardCircleGrid &board, const int image_idx,
     const std::optional<std::vector<base::MarkerCoding>> &prebuilt_coding_markers)
@@ -735,7 +859,7 @@ detection::CirclegridBlobResult detection::detect_circlegrid_blobs(
         cv::bitwise_not(binarized_temp, inverted_binarization_temp);
 
         const auto ring_and_coding =
-            filter_as_objects_simple_descriptors_rings(input_scaled, inverted_binarization_temp, parameters);
+            filter_as_objects_simple_descriptors_rings(input_scaled, inverted_binarization_temp, parameters, true);
 
         std::vector<base::MarkerCoding> coding_markers;
         for (const auto &marker : ring_and_coding)
@@ -757,6 +881,13 @@ detection::CirclegridBlobResult detection::detect_circlegrid_blobs(
 
         result.attempts.push_back(std::move(attempt));
     }
+
+    BlobAttempt merged = merge_attempts(result.attempts);
+    const std::vector<base::MarkerCoding> merged_markers = merged.to_markers();
+    std::vector<cv::Point2f> centers;
+    merged.fcg_found = merged_markers.size() >= total_expected_markers &&
+                       identification::circlegrid::find_circles_grid_centers(centers, merged_markers, board);
+    result.attempts.push_back(std::move(merged));
     return result;
 }
 
@@ -921,10 +1052,17 @@ base::ImageDecoding detection::identify_circlegrid_from_blobs(
         return make_failed_result(input, binarized, inverted_binarization);
     }
 
-    const bool primary_succeeded = best_find_circles_grid_succeeded;
-    std::string identification_method = primary_succeeded ? "findCirclesGrid" : "none";
+    const std::optional<std::vector<int>> partial_ids =
+        best_find_circles_grid_succeeded
+            ? std::nullopt
+            : identify_partly_visible_board(coding_markers, board, cv::Size(blobs.image_cols, blobs.image_rows),
+                                            tracker_state);
+    const bool primary_succeeded = best_find_circles_grid_succeeded || partial_ids.has_value();
+    std::string identification_method = best_find_circles_grid_succeeded ? "findCirclesGrid"
+                                        : partial_ids.has_value()        ? "latticeWalk"
+                                                                         : "none";
 
-    std::vector<int> global_ids = best_indices;
+    std::vector<int> global_ids = partial_ids.value_or(best_indices);
 
     // Orientation ambiguity is now resolved inside test_find_circles_grid via discrete optimization
     // (trying all 4 orientations and picking the one with lowest homography reprojection error).
@@ -2021,7 +2159,7 @@ base::ImageDecoding detection::identify_circlegrid_from_blobs(
     // Compute a homography from findCirclesGrid reference positions to current frame positions.
     // For each adjacent-row pair, check if the current assignment or swapped assignment
     // better matches the projected reference positions.
-    if (!tracker_state.last_fcg_positions_.empty() && identification_method != "findCirclesGrid")
+    if (!tracker_state.last_fcg_positions_.empty() && !primary_succeeded)
     {
         const int total = board.rows_ * board.cols_;
         const auto& ref = tracker_state.last_fcg_positions_;
@@ -2110,7 +2248,7 @@ base::ImageDecoding detection::identify_circlegrid_from_blobs(
     // approximately the PREVIOUS position of gid Y (a hex neighbor),
     // and gid Y is NOT in the current frame, then gid X likely stole gid Y's marker.
     // Only run on grids with 180° ambiguity (even rows) where swaps can occur.
-    if (tracker_state.has_previous_ && identification_method != "findCirclesGrid" && has_180_ambiguity)
+    if (tracker_state.has_previous_ && !primary_succeeded && has_180_ambiguity)
     {
         const int total = board.rows_ * board.cols_;
 
@@ -2289,7 +2427,7 @@ base::ImageDecoding detection::identify_circlegrid_from_blobs(
                 // 4. Repeat until stable or all markers within threshold
                 // This converges because removing one bad marker improves H for all others.
                 int outliers_removed = 0;
-                const bool allow_removal = (identification_method != "findCirclesGrid");
+                const bool allow_removal = !primary_succeeded;
 
                 for (int iter = 0; iter < 10 && allow_removal; ++iter)
                 {
@@ -2434,6 +2572,7 @@ base::ImageDecoding detection::identify_circlegrid_from_blobs(
         // Trigger when we have enough clean seeds, a significant gap to fill,
         // and an FCG reference to project from.
         const bool need_recovery = has_fcg_ref
+            && !primary_succeeded
             && post_cleanup_count >= 8
             && post_cleanup_count < detected_blobs * 3 / 4
             && (detected_blobs - post_cleanup_count) >= 4;
