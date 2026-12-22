@@ -22,9 +22,11 @@ constexpr int kMaxBasisExtent = 3;  // longest grid offset, in half columns or r
 constexpr int kCellArea = 2;        // half columns times rows per circle
 constexpr float kGoodWalkShare = 0.9f;
 constexpr int kMaxStarts = 6;
-constexpr float kCertainMedianError = 0.03f;  // of a seen grid, in circle spacings
-constexpr int kMaxOffBoard = 3;               // circles on the grid but off the board
-constexpr int kClearlyFewer = 4;              // unexplained circles and positions by which one place beats another
+constexpr std::size_t kMaxBases = 5;
+constexpr int kMaxOffBoard = 3;     // circles on the grid but off the board
+constexpr int kOffBoardWeight = 4;  // such a circle, in positions in view without a circle
+constexpr int kClearlyFewer = 4;    // positions without a circle by which one place beats another
+constexpr float kMaxUnexplainedShare = 0.1f;  // of the circles, that a place may leave beyond kClearlyFewer
 constexpr float kMaxExpectedOffset = 0.6f;    // median distance to the expected positions, in circle spacings
 constexpr float kClearlyCloser = 0.6f;        // ratio of that distance between the best and the next place
 constexpr std::size_t kMinExpected = 8;
@@ -43,7 +45,7 @@ struct Placement
 {
     int quarter_turns;
     cv::Point shift;
-    int unexplained;  // circles off the board, plus board positions in view without a circle
+    int unexplained;  // board positions in view without a circle, plus circles off the board, weighted
     float offset;     // median distance to the expected positions, in circle spacings
 };
 
@@ -187,48 +189,36 @@ std::optional<Walk> find_longest_walk(const std::vector<cv::Point2f>& points)
     return longest;
 }
 
-/// The walked circles as one grid, trying what the walk's directions may stand for until one clearly fits.
-std::optional<SeenGrid> see_walked_grid(const std::vector<cv::Point2f>& points, const Walk& walk,
-                                        const cv::Size& image_size)
+bool is_turned(const Basis& basis, const Basis& other)
 {
-    std::optional<SeenGrid> best;
-    std::vector<Basis> tried;
+    const std::array<int, 3> turns{1, 2, 3};
+    return std::any_of(turns.begin(), turns.end(), [&basis, &other](const int quarter_turns)
+                       { return turn(other.first, quarter_turns) == basis.first &&
+                                turn(other.second, quarter_turns) == basis.second; });
+}
+
+/// Grid positions of the walked circles, one set per meaning the walk's directions may have, the likeliest first.
+std::vector<std::vector<std::optional<cv::Point>>> positions_of_walk(const Walk& walk, const std::size_t point_count)
+{
+    std::vector<Basis> bases;
     for (const Basis& basis : find_bases(walk.is_clockwise))
     {
-        const bool is_turned_repeat = std::any_of(tried.begin(), tried.end(),
-                                                  [&basis](const Basis& earlier)
-                                                  {
-                                                      const std::array<int, 3> turns{1, 2, 3};
-                                                      return std::any_of(turns.begin(), turns.end(),
-                                                                         [&basis, &earlier](const int turns_made)
-                                                                         {
-                                                                             return turn(earlier.first, turns_made) ==
-                                                                                        basis.first &&
-                                                                                    turn(earlier.second, turns_made) ==
-                                                                                        basis.second;
-                                                                         });
-                                                  });
-        if (is_turned_repeat)
+        if (bases.size() < kMaxBases && std::none_of(bases.begin(), bases.end(), [&basis](const Basis& earlier)
+                                                     { return is_turned(basis, earlier); }))
         {
-            continue;
+            bases.push_back(basis);
         }
-        tried.push_back(basis);
-        std::vector<std::optional<cv::Point>> positions(points.size());
+    }
+    std::vector<std::vector<std::optional<cv::Point>>> sets;
+    for (const Basis& basis : bases)
+    {
+        std::vector<std::optional<cv::Point>>& positions = sets.emplace_back(point_count);
         for (const auto& [cell, point_index] : walk.point_at)
         {
             positions.at(point_index) = basis(cell);
         }
-        std::optional<SeenGrid> grid = see_grid(points, positions, image_size);
-        if (grid && (!best || grid->median_error < best->median_error))
-        {
-            best = std::move(grid);
-        }
-        if (best && best->median_error < kCertainMedianError)
-        {
-            break;
-        }
     }
-    return best;
+    return sets;
 }
 
 /// Median distance, in circle spacings, between the circles and where their ids are expected.
@@ -260,6 +250,11 @@ float expected_offset(const std::vector<cv::Point2f>& points, const std::vector<
     const auto middle = offsets.begin() + static_cast<std::ptrdiff_t>(offsets.size() / 2);
     std::nth_element(offsets.begin(), middle, offsets.end());
     return *middle;
+}
+
+int max_unexplained_of(const std::size_t point_count)
+{
+    return kClearlyFewer + static_cast<int>(kMaxUnexplainedShare * static_cast<float>(point_count));
 }
 
 std::vector<int> place(const SeenGrid& grid, const Placement& placement, const BoardCircleGrid& board)
@@ -302,7 +297,7 @@ std::vector<Placement> find_placements(const SeenGrid& grid, const BoardCircleGr
             {
                 continue;
             }
-            int unexplained = static_cast<int>(off_board);
+            int unexplained = kOffBoardWeight * static_cast<int>(off_board);
             for (int id = 0; id < board.rows_ * board.cols_; ++id)
             {
                 const cv::Point position = turn(position_of(id, board) - shift, (4 - quarter_turns) % 4);
@@ -328,10 +323,6 @@ std::optional<Placement> choose_placement(std::vector<Placement> placements, con
                                           const std::vector<cv::Point2f>& points, const BoardCircleGrid& board,
                                           const std::vector<std::optional<cv::Point2f>>& expected)
 {
-    if (placements.empty())
-    {
-        return std::nullopt;
-    }
     const int fewest = std::min_element(placements.begin(), placements.end(),
                                         [](const Placement& left, const Placement& right)
                                         { return left.unexplained < right.unexplained; })
@@ -416,19 +407,54 @@ std::optional<std::vector<int>> identify_partial_grid(const std::vector<cv::Poin
         return std::nullopt;
     }
     const std::optional<Walk> walk = find_longest_walk(points);
-    std::optional<SeenGrid> grid =
-        walk && walk->point_at.size() >= min_circles ? see_walked_grid(points, *walk, image_size) : std::nullopt;
-    if (!grid)
+    std::vector<std::vector<std::optional<cv::Point>>> starting_sets;
+    if (walk && walk->point_at.size() >= min_circles)
     {
-        grid = see_grid(points, positions_of_nearest(points, expected, board), image_size);
+        starting_sets = positions_of_walk(*walk, points.size());
     }
+    starting_sets.push_back(positions_of_nearest(points, expected, board));
+
+    const int max_unexplained = max_unexplained_of(points.size());
+    for (const std::vector<std::optional<cv::Point>>& starting : starting_sets)
+    {
+        const std::optional<SeenGrid> grid = see_grid(points, starting, image_size);
+        if (!grid)
+        {
+            continue;
+        }
+        std::vector<Placement> placements = find_placements(*grid, board, image_size);
+        std::erase_if(placements, [max_unexplained](const Placement& placement)
+                      { return placement.unexplained > max_unexplained; });
+        if (!placements.empty())
+        {
+            const std::optional<Placement> placement =
+                choose_placement(std::move(placements), *grid, points, board, expected);
+            return placement ? std::optional(place(*grid, *placement, board)) : std::nullopt;
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<std::vector<int>> confirm_ids(const std::vector<cv::Point2f>& points, const std::vector<int>& ids,
+                                            const BoardCircleGrid& board, const cv::Size& image_size)
+{
+    std::vector<std::optional<cv::Point>> positions;
+    positions.reserve(ids.size());
+    std::transform(ids.begin(), ids.end(), std::back_inserter(positions), [&board](const int id)
+                   { return id < 0 ? std::nullopt : std::optional(position_of(id, board)); });
+    const std::optional<SeenGrid> grid = see_grid(points, positions, image_size);
     if (!grid)
     {
         return std::nullopt;
     }
-    const std::optional<Placement> placement =
-        choose_placement(find_placements(*grid, board, image_size), *grid, points, board, expected);
-    return placement ? std::optional(place(*grid, *placement, board)) : std::nullopt;
+    const std::vector<Placement> placements = find_placements(*grid, board, image_size);
+    const auto as_given = std::find_if(placements.begin(), placements.end(), [](const Placement& placement)
+                                       { return placement.quarter_turns == 0 && placement.shift == cv::Point(0, 0); });
+    if (as_given == placements.end() || as_given->unexplained > max_unexplained_of(points.size()))
+    {
+        return std::nullopt;
+    }
+    return place(*grid, *as_given, board);
 }
 
 }  // namespace identification::circlegrid

@@ -36,4 +36,14 @@ std::optional<std::vector<int>> identify_partial_grid(const std::vector<cv::Poin
                                                       const BoardCircleGrid& board, const cv::Size& image_size,
                                                       const std::vector<std::optional<cv::Point2f>>& expected);
 
+/// \brief Check ids found by other means against one view of the board.
+///
+/// \param points     detected circle centres, in pixels
+/// \param ids        global id per point, -1 for none
+/// \param board      board geometry, an asymmetric grid
+/// \param image_size image the circles were detected in
+/// \return the ids, slipped ones put right and missing ones filled in, or nothing when they do not fit the board
+std::optional<std::vector<int>> confirm_ids(const std::vector<cv::Point2f>& points, const std::vector<int>& ids,
+                                            const BoardCircleGrid& board, const cv::Size& image_size);
+
 }  // namespace identification::circlegrid

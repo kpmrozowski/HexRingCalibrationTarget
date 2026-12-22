@@ -773,6 +773,15 @@ detection::BlobAttempt merge_attempts(const std::vector<detection::BlobAttempt> 
     return merged;
 }
 
+std::vector<cv::Point2f> centres_of(const std::vector<base::MarkerCoding> &markers)
+{
+    std::vector<cv::Point2f> centres;
+    centres.reserve(markers.size());
+    std::transform(markers.begin(), markers.end(), std::back_inserter(centres),
+                   [](const base::MarkerCoding &marker) { return cv::Point2f(marker.col_, marker.row_); });
+    return centres;
+}
+
 /// Global id per marker of a partly visible board, or nothing when most markers would stay without one.
 std::optional<std::vector<int>> identify_partly_visible_board(
     const std::vector<base::MarkerCoding> &markers, const BoardCircleGrid &board, const cv::Size &image_size,
@@ -787,12 +796,8 @@ std::optional<std::vector<int>> identify_partly_visible_board(
             expected.at(global_id) = tracker_state.predict_position(global_id, tracker_state.frame_counter_);
         }
     }
-    std::vector<cv::Point2f> points;
-    points.reserve(markers.size());
-    std::transform(markers.begin(), markers.end(), std::back_inserter(points),
-                   [](const base::MarkerCoding &marker) { return cv::Point2f(marker.col_, marker.row_); });
     std::optional<std::vector<int>> ids =
-        identification::circlegrid::identify_partial_grid(points, board, image_size, expected);
+        identification::circlegrid::identify_partial_grid(centres_of(markers), board, image_size, expected);
     if (ids && 2 * std::count(ids->begin(), ids->end(), -1) > static_cast<std::ptrdiff_t>(ids->size()))
     {
         return std::nullopt;
@@ -2821,6 +2826,16 @@ base::ImageDecoding detection::identify_circlegrid_from_blobs(
     for (const auto &r : rings)
     {
         current_ids.push_back(r.global_id_);
+    }
+    if (!primary_succeeded && board.is_asymetric_)
+    {
+        const std::optional<std::vector<int>> confirmed = identification::circlegrid::confirm_ids(
+            centres_of(coding_markers), current_ids, board, cv::Size(blobs.image_cols, blobs.image_rows));
+        current_ids = confirmed.value_or(std::vector<int>(rings.size(), -1));
+        for (size_t i = 0; i < rings.size(); ++i)
+        {
+            rings[i].global_id_ = current_ids[i];
+        }
     }
     tracker_state.last_method_ = identification_method;
 

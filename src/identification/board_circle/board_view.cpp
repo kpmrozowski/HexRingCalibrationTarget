@@ -17,6 +17,9 @@ namespace
 {
 
 constexpr std::array<double, 5> kFocalGuesses{0.45, 0.6, 0.9, 1.5, 3.0};  // in image half diagonals
+constexpr double kMinFocal = 0.3;                                         // the same
+constexpr double kMaxFocal = 8.0;                                         // the same
+constexpr double kMaxDistortion = 1.0;
 constexpr double kMaxInitialAngle = 1.2;  // rays further off the lens axis are left out of the first pose, in radians
 constexpr double kInitialInlierDistance = 0.05;  // on the plane at unit depth
 constexpr int kMaxIterations = 40;
@@ -28,7 +31,7 @@ constexpr int kPatchMargin = 6;            // positions tried around the startin
 constexpr float kMaxMatchDistance = 0.3f;  // in distances to the closest other position
 constexpr float kMaxMedianError = 0.08f;
 constexpr float kViewMargin = 0.75f;  // from the image border, in circle spacings, where a circle must be seen
-constexpr std::size_t kMinCircles = 12;
+constexpr std::size_t kMinCircles = 8;
 constexpr double kMinDepth = 1e-3;
 
 using Parameters = PlaneView::Parameters;
@@ -57,6 +60,13 @@ cv::Vec3d translation_of(const Parameters& parameters)
 {
     constexpr int kFirst = PlaneView::kLensCount + 3;
     return {parameters(kFirst), parameters(kFirst + 1), parameters(kFirst + 2)};
+}
+
+bool is_plausible_lens(const Parameters& parameters, const cv::Size& image_size)
+{
+    const double half_diagonal = 0.5 * std::hypot(image_size.width, image_size.height);
+    return parameters.allFinite() && parameters(0) > kMinFocal * half_diagonal &&
+           parameters(0) < kMaxFocal * half_diagonal && std::abs(parameters(1)) < kMaxDistortion;
 }
 
 double weight_of(const Eigen::Vector2d& residual)
@@ -122,7 +132,7 @@ PlaneView refine(const Parameters& start, const std::vector<cv::Point3d>& positi
         evaluate(view.parameters, positions, pixels, image_size, &normal, &gradient);
         normal.diagonal() *= 1.0 + damping;
         const Parameters candidate = view.parameters + normal.partialPivLu().solve(gradient);
-        const double cost = candidate.allFinite() && candidate(0) > 0.0
+        const double cost = is_plausible_lens(candidate, image_size)
                                 ? evaluate(candidate, positions, pixels, image_size, nullptr, nullptr)
                                 : std::numeric_limits<double>::max();
         if (cost >= view.cost)
