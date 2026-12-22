@@ -150,7 +150,8 @@ std::vector<std::vector<cv::Point2f>> order_on_board(const std::vector<cv::Point
         const bool is_whole_board = std::all_of(walk.point_at.begin(), walk.point_at.end(),
                                                 [&centres, &points, &basis, &low, &board](const auto& entry)
                                                 {
-                                                    const std::optional<int> id = id_at(basis(entry.first) - low, board);
+                                                    const std::optional<int> id =
+                                                        id_at(basis(entry.first) - low, board);
                                                     if (id)
                                                     {
                                                         centres.at(*id) = points.at(entry.second);
